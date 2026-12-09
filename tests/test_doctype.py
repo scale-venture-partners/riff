@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from riff.doctype import DOC_TYPES, TYPE_NAMES, UNRESOLVED, forced, is_valid_type
+from riff.doctype import DOC_TYPES, SPOKEN_TYPES, TYPE_NAMES, UNRESOLVED, forced, is_valid_type
 from riff.rules import load_rules
 from riff.rules.base import REGISTRY, rule_applies
 
@@ -63,7 +63,8 @@ def test_doc_type_result_sources():
 
 def test_greeting_rule_is_type_gated():
     g = REGISTRY["JEV112"]
-    assert g.skip_for == ("email", "letter", "presentation"), "a deck cover's presenter line is not a greeting"
+    assert g.skip_for == ("email", "letter", "presentation", "speech", "voiceover"), \
+        "a deck cover's presenter line and a speaker's opening are not greetings"
     assert g.scope == "document"
     assert rule_applies(g, "email") is False
     assert rule_applies(g, "memo") is True
@@ -140,7 +141,7 @@ def test_type_samples_extract_and_are_plausible():
 
     sample_dir = Path(__file__).resolve().parent.parent / "samples" / "types"
     files = sorted(sample_dir.iterdir())
-    assert len(files) >= 20
+    assert len(files) >= 22
     for f in files:
         doc = extract(f)
         assert doc.word_count > 3, f
@@ -155,3 +156,79 @@ def test_promotional_and_terse_gating():
         assert "notes" in REGISTRY[code].skip_for
         assert "script" in REGISTRY[code].skip_for
         assert rule_applies(REGISTRY[code], "notes") is False
+
+
+def test_spoken_types_are_known_types():
+    assert SPOKEN_TYPES == ("speech", "voiceover")
+    for t in SPOKEN_TYPES:
+        assert is_valid_type(t)
+
+
+def test_page_rules_step_aside_for_spoken_types():
+    # Signposting and greetings are normal when speaking; CLR016 replaces CLR001's written limit.
+    for code in ("JEV001", "JEV112", "CLR001"):
+        for t in SPOKEN_TYPES:
+            assert rule_applies(REGISTRY[code], t) is False, (code, t)
+    assert rule_applies(REGISTRY["CLR001"], "essay") is True
+
+
+def test_spoken_rules_gated_and_cited():
+    for code, types in {"JEV680": SPOKEN_TYPES, "JEV681": ("voiceover",), "JEV682": SPOKEN_TYPES,
+                        "CLR016": SPOKEN_TYPES, "RIF011": SPOKEN_TYPES, "JEV683": ("speech",),
+                        "JEV684": SPOKEN_TYPES, "JEV685": SPOKEN_TYPES, "CLR017": SPOKEN_TYPES}.items():
+        r = REGISTRY[code]
+        assert r.applies_to == types
+        assert r.source
+        assert rule_applies(r, "memo") is False
+        assert rule_applies(r, None) is True
+    assert REGISTRY["JEV682"].default is False
+    assert REGISTRY["CLR017"].default is False
+    assert rule_applies(REGISTRY["JEV681"], "speech") is False
+
+
+def _lint_spoken(text: str, doc_type: str):
+    from riff.engine import lint_document
+    from riff.extract import extract_markdown
+    from riff.settings import Settings
+
+    settings = Settings(jev=False)
+    settings.forced_type = doc_type
+    return {f.code for f in lint_document(extract_markdown(text), settings).findings}
+
+
+def test_long_spoken_sentence_and_eye_only_text_flagged_offline():
+    long_one = " ".join(["word"] * 30) + "."
+    codes = _lint_spoken(long_one + " See the table below, e.g. https://example.com/plans.", "voiceover")
+    assert {"CLR016", "RIF011"} <= codes
+    assert "CLR001" not in _lint_spoken(" ".join(["word"] * 50) + ".", "speech")
+    # The same text typed as an essay keeps the written-prose limit and skips the spoken rules.
+    assert _lint_spoken(" ".join(["word"] * 50) + ".", "essay") >= {"CLR001"}
+    assert not ({"CLR016", "RIF011"} & _lint_spoken(long_one + " See the table below.", "essay"))
+
+
+def test_clean_spoken_sample_has_no_offline_findings():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent / "samples" / "types"
+    for name, t in (("voiceover.md", "voiceover"), ("speech.md", "speech")):
+        codes = _lint_spoken((root / name).read_text(), t)
+        assert not ({"CLR016", "RIF011"} & codes), (name, codes)
+
+
+def test_over_target_length_needs_a_target():
+    from riff.engine import lint_document
+    from riff.extract import extract_markdown
+    from riff.settings import Settings
+
+    text = " ".join(["word."] * 300)  # two minutes at 150 wpm
+    doc = extract_markdown(text)
+
+    def codes(**kw):
+        s = Settings(jev=False, extend_select=("CLR017",), **kw)
+        s.forced_type = "voiceover"
+        return {f.code for f in lint_document(doc, s).findings}
+
+    assert "CLR017" not in codes()
+    assert "CLR017" not in codes(target_minutes=3)
+    assert "CLR017" in codes(target_minutes=1)
+    assert "CLR017" not in codes(target_minutes=1, speaking_wpm=400)

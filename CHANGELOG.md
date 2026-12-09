@@ -6,6 +6,16 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- Spoken formats. New document types `speech` (keynotes, town halls, a presenter's talk track) and
+  `voiceover` (narration for a product demo or webinar). `JEV001` preamble, `JEV112` greeting and `CLR001`
+  long sentence step aside for them; `CLR016` (25-word spoken sentence), `RIF011` (URLs, "e.g." and
+  "see below" a listener cannot hear), `JEV680` too dense to hear, `JEV681` narrates the screen (voiceover)
+  and `JEV682` no takeaway (off by default) apply to them, and `JEV602` undefined term now covers them.
+  Also `JEV683` reads the slide (speech), `JEV684` stiff for speech, `JEV685` numbers too precise to hear,
+  and `CLR017` over target length (off by default; set `target-minutes`, `speaking-wpm` defaults to 150, or
+  `--target-minutes`).
+
 ## [0.3.0] - 2026-11-11
 
 The first PyPI release since 0.1.0: the publish job for the 0.2.0 tag was cancelled before it ran, so

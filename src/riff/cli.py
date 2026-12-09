@@ -46,6 +46,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="do not classify the document type (type-specific rules then run everywhere)")
     p.add_argument("--model", help="decision model: jev-latest, typesafe:<name>, openai:gpt-6-luna, or system-one:<name> (default from config, else jev-latest)")
     p.add_argument("--max-sentence-words", type=int, help="word limit for CLR001 (default 45)")
+    p.add_argument("--target-minutes", type=float, metavar="M",
+                   help="speaking-time budget for CLR014 on speeches and voiceovers (off unless set)")
     p.add_argument("--jev-min-words", type=int, metavar="N",
                    help="shortest paragraph or sentence sent to Jev (default 8; 4 for .pptx)")
     p.add_argument("--outline", action="store_true",
@@ -80,6 +82,10 @@ def _apply_overrides(settings: Settings, args: argparse.Namespace) -> Settings:
         settings.model = args.model
     if args.max_sentence_words is not None:
         settings.max_sentence_words = args.max_sentence_words
+    if args.target_minutes is not None:
+        if args.target_minutes <= 0:
+            raise ValueError(f"--target-minutes must be positive, not {args.target_minutes}")
+        settings.target_minutes = args.target_minutes
     if args.jev_min_words is not None:
         if args.jev_min_words < 1:
             raise ValueError(f"--jev-min-words must be at least 1, not {args.jev_min_words}")

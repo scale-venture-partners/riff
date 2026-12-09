@@ -214,6 +214,8 @@ classify = true                          # set false to skip document-type class
 # type = "memo"                          # force the document type for every file under this config
 jev-concurrency = 8                      # Jev requests in flight at once
 max-sentence-words = 40                  # CLR001 threshold
+target-minutes = 5                      # CLR017: speaking-time budget for speeches and voiceovers
+speaking-wpm = 150                      # words a minute used to estimate speaking time
 max-reading-grade = 12                   # CLR002 threshold
 jev-min-words = 4                        # shortest paragraph or sentence sent to Jev (default 8; 4 for .pptx)
 
@@ -241,8 +243,11 @@ normal in an **email** but a tell in a **memo** or **SMS**, so the built-in `JEV
 The type identifiers are: `sms`, `email`, `chat_message`, `memo`, `letter`, `essay`,
 `blog_post`, `article`, `report`, `academic_paper`, `book_chapter`, `documentation`,
 `release_notes`, `marketing_copy`, `social_post`, `product_description`, `review`,
-`press_release`, `resume`, `script`, `poem`, `notes`, `presentation`, `other`. A `.pptx` is a
-`presentation` from its format, without a classification call.
+`press_release`, `resume`, `script`, `speech`, `voiceover`, `poem`, `notes`, `presentation`, `other`.
+A `.pptx` is a `presentation` from its format, without a classification call. `speech` (a keynote,
+town hall, or a presenter's talk track) and `voiceover` (narration for a product demo or webinar) are
+written to be heard: the written-page rules for sentence length, signposting and greetings step
+aside for them, and spoken-format rules take over.
 
 ## Custom rules
 
@@ -301,7 +306,7 @@ obey the same `select`/`ignore`/`threshold` controls as built-in rules, so
 
 ## Rules
 
-107 rules (82 semantic, 25 static). A `·` means off by default; enable it with `--select` or `--extend-select`.
+116 rules (88 semantic, 28 static). A `·` means off by default; enable it with `--select` or `--extend-select`.
 
 ### CLR — Clarity metrics (arithmetic Jev can't do)
 
@@ -317,6 +322,8 @@ obey the same `select`/`ignore`/`threshold` controls as built-in rules, so
 | `CLR005` | uniform-sentence-length |   | static | document | Sentence lengths are unusually even | Desaire et al. 2023 (PMC10328544); Wikipedia, Signs of AI writing |
 | `CLR006` | uniform-paragraph-length |   | static | document | Paragraph lengths are unusually even | Desaire et al. 2023 (PMC10328544); Wikipedia, Signs of AI writing |
 | `CLR007` | conclusion-closers |   | static | document | Paragraphs keep closing on a 'So…' / 'which is why…' takeaway | tropes.fyi |
+| `CLR016` | long-spoken-sentence |   | static | document | Sentence too long to say in one breath | Noonan, On Speaking Well; Block, Sound Reporting (NPR) |
+| `CLR017` | over-target-length | · | static | document | Spoken script runs longer than the target time | Practitioner voiceover guides: read aloud with a stopwatch; 130-160 words a minute |
 | `CLR008` | uniform-section-size | · | static | document | Sections are all about the same length | Corpus calibration (human technical posts vs AI drafts) |
 | `CLR009` | paragraph-too-long | · | static | document | Paragraph runs past the sentence limit | Google developer documentation style guide: paragraphs |
 | `CLR010` | bold-density |   | static | document | Too much of the prose is bold | Nielsen Norman Group: formatting long-form content |
@@ -403,6 +410,12 @@ obey the same `select`/`ignore`/`threshold` controls as built-in rules, so
 | `JEV650` | forced-rhyme |   | Jev | block | Rhyme that distorts word choice or syntax to hit the rhyme | Oliver, A Poetry Handbook; Fry, The Ode Less Travelled |
 | `JEV660` | vague-changelog-entry |   | Jev | block | A release note that says nothing specific ('various improvements') | Keep a Changelog (keepachangelog.com) |
 | `JEV670` | weak-resume-bullet |   | Jev | block | A resume entry with no strong action verb or concrete result | Resume conventions (strong action verbs, quantified results) |
+| `JEV680` | too-dense-to-hear |   | Jev | block | A sentence packing more than a listener can hold in one pass | Noonan, On Speaking Well; Block, Sound Reporting: The NPR Guide to Audio Journalism and Production |
+| `JEV681` | narrates-the-screen |   | Jev | block | Narration that reads out clicks and labels without saying why they matter | Adapted from Clark & Mayer, e-Learning and the Science of Instruction (redundancy principle) |
+| `JEV682` | no-takeaway | · | Jev | document | A talk or demo that never says what the audience should remember or do | Heath & Heath, Made to Stick |
+| `JEV683` | reads-the-slide |   | Jev | block | A talk track that reads the slide aloud instead of adding to it | Adapted from Clark & Mayer, e-Learning and the Science of Instruction (redundancy principle); Duarte, Slide:ology |
+| `JEV684` | stiff-for-speech |   | Jev | block | Formal written register that nobody would say aloud | Clark & Mayer, e-Learning and the Science of Instruction (personalization principle); Noonan, On Speaking Well |
+| `JEV685` | numbers-too-precise-to-hear |   | Jev | block | A figure stated more precisely than a listener can retain | Block, Sound Reporting: The NPR Guide to Audio Journalism and Production |
 | `JEV701` | label-title |   | Jev | title | A slide title that names a topic instead of stating the slide's point | Alley, The Craft of Scientific Presentations (assertion-evidence) |
 | `JEV702` | title-not-delivered |   | Jev | section | A section or slide whose body doesn't support what its title says | Minto, The Pyramid Principle |
 | `JEV703` | two-points-one-slide | · | Jev | section | A slide that makes more than one main point | Alley, The Craft of Scientific Presentations (assertion-evidence) |
@@ -420,6 +433,7 @@ obey the same `select`/`ignore`/`threshold` controls as built-in rules, so
 | `RIF003` | bold-first-bullets |   | static | document | Most list items open with a bold lead-in | tropes.fyi |
 | `RIF004` | revision-badge |   | static | block | Note about an edit ("+2 added", "updated to include") left in the text | Observed in AI-edited slides and docs |
 | `RIF005` | out-of-order-parts |   | static | section | A numbered step or part comes after a later one | Minto, The Pyramid Principle |
+| `RIF011` | written-for-the-eye |   | static | block | Spoken script uses URLs, 'e.g.', or 'see below' that cannot be heard | Block, Sound Reporting (NPR); Noonan, On Speaking Well |
 | `RIF006` | heading-hierarchy |   | static | document | Heading levels skip, a section has one subsection, or h1 repeats | Google developer documentation style guide: headings; APA Style: headings |
 | `RIF007` | heading-form |   | static | document | Heading carries a number prefix, a link, or a leading emoji | Google developer documentation style guide: headings; Wikipedia, Signs of AI writing |
 | `RIF008` | changelog-shape |   | static | document | Changelog departs from the Keep a Changelog layout | Keep a Changelog 1.1.0 |
@@ -471,6 +485,8 @@ Every other rule runs on every type, apart from types it explicitly skips.
 | press_release | `JEV620` | AP Stylebook; Kovach & Rosenstiel, The Elements of Journalism |
 | resume | `JEV670` | Resume conventions (strong action verbs, quantified results) |
 | script | `JEV640` | McKee, Story; Field, Screenplay |
+| speech | `JEV602`, `JEV680`, `JEV682`, `JEV683`, `JEV684`, `JEV685`, `CLR016`, `RIF011`, `CLR017` | Hargis et al., Developing Quality Technical Information (IBM); Microsoft Writing Style Guide; Noonan, On Speaking Well; Block, Sound Reporting: The NPR Guide to Audio Journalism and Production; Heath & Heath, Made to Stick; Adapted from Clark & Mayer, e-Learning and the Science of Instruction (redundancy principle); Duarte, Slide:ology; Clark & Mayer, e-Learning and the Science of Instruction (personalization principle); Block, Sound Reporting (NPR); Practitioner voiceover guides: read aloud with a stopwatch; 130-160 words a minute |
+| voiceover | `JEV602`, `JEV680`, `JEV681`, `JEV682`, `JEV684`, `JEV685`, `CLR016`, `RIF011`, `CLR017` | Hargis et al., Developing Quality Technical Information (IBM); Microsoft Writing Style Guide; Noonan, On Speaking Well; Block, Sound Reporting: The NPR Guide to Audio Journalism and Production; Adapted from Clark & Mayer, e-Learning and the Science of Instruction (redundancy principle); Heath & Heath, Made to Stick; Clark & Mayer, e-Learning and the Science of Instruction (personalization principle); Block, Sound Reporting (NPR); Practitioner voiceover guides: read aloud with a stopwatch; 130-160 words a minute |
 | poem | `JEV650` | Oliver, A Poetry Handbook; Fry, The Ode Less Travelled |
 | presentation | `JEV701`, `JEV702`, `JEV703`, `JEV711`, `CLR012` | Alley, The Craft of Scientific Presentations (assertion-evidence); Minto, The Pyramid Principle; the consultant's 'ghost deck' test |
 

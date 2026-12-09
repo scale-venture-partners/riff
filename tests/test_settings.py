@@ -60,3 +60,10 @@ def test_load_from_pyproject(tmp_path):
     s = load_settings(start=tmp_path)
     assert s.select == ("JEV",)
     assert s.model == "jev-preview"
+
+
+def test_spoken_length_settings(tmp_path):
+    (tmp_path / "riff.toml").write_text("target-minutes = 5\nspeaking-wpm = 130\n")
+    s = load_settings(start=tmp_path)
+    assert (s.target_minutes, s.speaking_wpm) == (5.0, 130)
+    assert Settings().target_minutes is None

@@ -26,6 +26,9 @@ class Settings:
     model: str = "jev-latest"
     max_sentence_words: int = 45
     max_reading_grade: float = 14.0
+    # CLR017: spoken-length check. No target means the rule stays silent.
+    target_minutes: float | None = None
+    speaking_wpm: int = 150
     thresholds: dict[str, float] = field(default_factory=dict)
     jev_concurrency: int = 8
     # Paragraph and sentence units shorter than this are not sent to Jev. None: the format's default
@@ -76,6 +79,15 @@ def _as_tuple(value: object) -> tuple[str, ...]:
     return tuple(str(v) for v in value)
 
 
+def _optional_float(value) -> float | None:
+    if value is None:
+        return None
+    x = float(value)
+    if x <= 0:
+        raise ValueError(f"target-minutes must be positive, not {x}")
+    return x
+
+
 def _optional_int(value) -> int | None:
     if value is None:
         return None
@@ -123,6 +135,8 @@ def load_settings(explicit: Path | None = None, start: Path | None = None) -> Se
         model=str(table.get("model", "jev-latest")),
         max_sentence_words=int(table.get("max-sentence-words", table.get("max_sentence_words", 45))),
         max_reading_grade=float(table.get("max-reading-grade", table.get("max_reading_grade", 14.0))),
+        target_minutes=_optional_float(table.get("target-minutes", table.get("target_minutes"))),
+        speaking_wpm=int(table.get("speaking-wpm", table.get("speaking_wpm", 150))),
         thresholds=thresholds,
         jev_concurrency=int(table.get("jev-concurrency", table.get("jev_concurrency", 8))),
         jev_min_words=_optional_int(table.get("jev-min-words", table.get("jev_min_words"))),

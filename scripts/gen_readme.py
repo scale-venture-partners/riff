@@ -235,6 +235,8 @@ classify = true                          # set false to skip document-type class
 # type = "memo"                          # force the document type for every file under this config
 jev-concurrency = 8                      # Jev requests in flight at once
 max-sentence-words = 40                  # CLR001 threshold
+target-minutes = 5                      # CLR017: speaking-time budget for speeches and voiceovers
+speaking-wpm = 150                      # words a minute used to estimate speaking time
 max-reading-grade = 12                   # CLR002 threshold
 jev-min-words = 4                        # shortest paragraph or sentence sent to Jev (default 8; 4 for .pptx)
 
@@ -262,8 +264,11 @@ normal in an **email** but a tell in a **memo** or **SMS**, so the built-in `JEV
 The type identifiers are: `sms`, `email`, `chat_message`, `memo`, `letter`, `essay`,
 `blog_post`, `article`, `report`, `academic_paper`, `book_chapter`, `documentation`,
 `release_notes`, `marketing_copy`, `social_post`, `product_description`, `review`,
-`press_release`, `resume`, `script`, `poem`, `notes`, `presentation`, `other`. A `.pptx` is a
-`presentation` from its format, without a classification call.
+`press_release`, `resume`, `script`, `speech`, `voiceover`, `poem`, `notes`, `presentation`, `other`.
+A `.pptx` is a `presentation` from its format, without a classification call. `speech` (a keynote,
+town hall, or a presenter's talk track) and `voiceover` (narration for a product demo or webinar) are
+written to be heard: the written-page rules for sentence length, signposting and greetings step
+aside for them, and spoken-format rules take over.
 
 ## Custom rules
 
