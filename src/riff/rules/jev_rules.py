@@ -17,6 +17,7 @@ judge a title, a whole section, or the document's outline rather than one paragr
 
 from __future__ import annotations
 
+from riff.doctype import SPOKEN_TYPES
 from riff.rules.base import jev_rule
 
 T = "tropes.fyi"
@@ -39,7 +40,7 @@ COMPRESSION = "Clark, Martin & Mahowald, arXiv 2610.29162, via declauding entrie
 
 jev_rule(
     "JEV001", "preamble", "Announces what it is about to say instead of saying it",
-    category="Composition", source=T, threshold=0.65, skip_for=("documentation", "presentation"),
+    category="Composition", source=T, threshold=0.65, skip_for=("documentation", "presentation") + SPOKEN_TYPES,
     explanation="Opening that sets up the answer instead of being the answer (\"Two constraints shape the design\").",
     examples=("Two constraints shape the design.", "Before diving in, let me set up what follows."),
     question={
@@ -348,7 +349,7 @@ jev_rule(
 
 jev_rule(
     "JEV112", "misplaced-greeting", "A personal greeting or sign-off where the format doesn't call for one",
-    category="Composition", source=T, threshold=0.7, scope="document", skip_for=("email", "letter", "presentation"),
+    category="Composition", source=T, threshold=0.7, scope="document", skip_for=("email", "letter", "presentation") + SPOKEN_TYPES,
     explanation="A greeting ('Hi Sam,') or sign-off ('Thanks, — Alex') is expected in an email or letter, "
     "but out of place in a memo, report, essay, SMS, or documentation. This rule skips email and letter; "
     "for any other type (or an unresolved one) it flags the greeting.",
@@ -963,7 +964,7 @@ jev_rule(
 jev_rule(
     "JEV602", "undefined-term", "An acronym or specialized term used without being defined on first use",
     category="Documentation", source=f"{HARGIS}; Microsoft Writing Style Guide", threshold=0.8, default=False,
-    applies_to=("documentation", "report", "academic_paper"),
+    applies_to=("documentation", "report", "academic_paper") + SPOKEN_TYPES,
     explanation="Clarity/completeness: expand an acronym or define a specialized term the first time it appears. "
     "Sources: Hargis et al., Developing Quality Technical Information; Microsoft Writing Style Guide.",
     examples=("Enable RBAC and apply the CRD before the DaemonSet rolls out.",),
@@ -1086,6 +1087,109 @@ jev_rule(
     question={
         "question": "Does this resume entry lead with a weak phrase like 'Responsible for' or 'Helped with', or "
         "otherwise lack a strong action verb and a concrete or quantified result?",
+    },
+)
+
+# Spoken formats: a listener cannot re-read, skim, or look a term up, so these judge what a page
+# reader would forgive. Business use: demo voiceovers and a presenter's talk track.
+CLARK_MAYER = "Clark & Mayer, e-Learning and the Science of Instruction"
+NPR = "Block, Sound Reporting: The NPR Guide to Audio Journalism and Production"
+NOONAN = "Noonan, On Speaking Well"
+HEATH = "Heath & Heath, Made to Stick"
+
+jev_rule(
+    "JEV680", "too-dense-to-hear", "A sentence packing more than a listener can hold in one pass",
+    category="Clarity", source=f"{NOONAN}; {NPR}",
+    threshold=0.72, applies_to=SPOKEN_TYPES,
+    explanation="A reader can re-read a crowded sentence; a listener gets one pass. Stacked clauses, a run of "
+    "figures or names, or a long list inside one sentence lose the audience. Split it, or move the numbers "
+    "to the slide or screen. Sources: Noonan, On Speaking Well; Block, Sound Reporting (NPR).",
+    examples=("Revenue grew 34% to $212M, driven by enterprise, which rose 41% while mid-market, still our "
+              "largest segment at 58% of ARR, grew 22%, and churn, at 3.1%, fell for the third quarter.",),
+    question={
+        "question": "Would a listener struggle to follow this when it is said aloud once, because it stacks "
+        "several clauses, figures, names, or list items into one breath?",
+        "not_for": "A short sentence, a simple list of two or three items, or a single figure the speaker is "
+        "stressing on purpose.",
+    },
+)
+
+jev_rule(
+    "JEV681", "narrates-the-screen", "Narration that reads out clicks and labels without saying why they matter",
+    category="Substance", source=f"Adapted from {CLARK_MAYER} (redundancy principle)", threshold=0.75,
+    applies_to=("voiceover",),
+    explanation="Narration should add what the screen cannot show: why this step matters and what the viewer "
+    "gets. Reading out 'click Settings, then click Integrations' repeats the visuals and leaves the value "
+    "unsaid. Adapted from the redundancy principle in Clark & Mayer, e-Learning and the Science of Instruction, "
+    "which warns against narration that duplicates what is already on screen.",
+    examples=("Now click Settings, then click Integrations, then click Add.",),
+    question={
+        "question": "Does this narration only read out the interface actions or on-screen labels -- clicks, "
+        "menu names, buttons -- without saying what the step achieves or why the viewer should care?",
+        "not_for": "A step that names the action and also gives its purpose or result, or a short transition "
+        "that orients the viewer ('Back on the dashboard').",
+    },
+)
+
+jev_rule(
+    "JEV682", "no-takeaway", "A talk or demo that never says what the audience should remember or do",
+    category="Narrative", source=HEATH, threshold=0.78, scope="document", default=False,
+    applies_to=SPOKEN_TYPES,
+    explanation="A listener keeps one or two things. A talk or demo with no stated takeaway or next step "
+    "leaves the audience to guess which. Off by default: the call is a judgment about the whole piece. "
+    "Source: Heath & Heath, Made to Stick.",
+    question={
+        "question": "Does this talk, demo, or narration end without stating a clear takeaway, decision, or "
+        "next step for the audience?",
+        "not_for": "A piece that states its main point or asks for a specific action, even briefly or "
+        "near the end.",
+    },
+)
+
+jev_rule(
+    "JEV683", "reads-the-slide", "A talk track that reads the slide aloud instead of adding to it",
+    category="Substance", source=f"Adapted from {CLARK_MAYER} (redundancy principle); Duarte, Slide:ology",
+    threshold=0.75, applies_to=("speech",),
+    explanation="The audience reads a slide faster than you speak. A talk track that recites the bullets "
+    "gives them the same words twice and nothing new. Say what the slide does not: the reason, the "
+    "example, the so-what. Adapted from the redundancy principle in Clark & Mayer; Duarte, Slide:ology.",
+    examples=("Our platform has three pillars: security, scale, and speed. Security. Scale. Speed.",),
+    question={
+        "question": "Does this read like a slide's bullet points or labels spoken aloud, restating a list "
+        "without adding an explanation, example, or reason?",
+        "not_for": "A spoken list that the speaker then explains or illustrates, or a short signpost that "
+        "names what is coming next.",
+    },
+)
+
+jev_rule(
+    "JEV684", "stiff-for-speech", "Formal written register that nobody would say aloud",
+    category="Tone", source=f"{CLARK_MAYER} (personalization principle); {NOONAN}", threshold=0.75,
+    applies_to=SPOKEN_TYPES,
+    explanation="Spoken language is conversational: plain words, contractions, 'you' and 'we'. Passive "
+    "constructions, nominalizations, and words like 'utilize' or 'facilitate' sound like a memo read out. "
+    "Sources: Clark & Mayer, personalization principle; Noonan, On Speaking Well.",
+    examples=("The utilization of this functionality facilitates the reduction of reconciliation effort.",),
+    question={
+        "question": "Is this written in a stiff, formal register that a person would not say out loud -- "
+        "passive phrasing, abstract nouns, bureaucratic words, no direct address -- rather than the way "
+        "someone talks to colleagues or customers?",
+        "not_for": "Plain, direct sentences, including formal-sounding ones that a speaker would really say, "
+        "and quoted or legal language the speaker must read exactly.",
+    },
+)
+
+jev_rule(
+    "JEV685", "numbers-too-precise-to-hear", "A figure stated more precisely than a listener can retain",
+    category="Clarity", source=NPR, threshold=0.75, applies_to=SPOKEN_TYPES,
+    explanation="A listener keeps 'about a third', not '33.7 percent'. Round the figure, or put the exact "
+    "number on screen and say the rounded one. Source: Block, Sound Reporting (NPR).",
+    examples=("Revenue was $212.4 million, up 34.2% from $158.3 million.",),
+    question={
+        "question": "Does this state figures with more digits or decimals than a listener could retain when "
+        "hearing them once, where a rounded number would carry the same meaning?",
+        "not_for": "A single exact figure the speaker is stressing on purpose, a year, a date, or a "
+        "version or product name that contains digits.",
     },
 )
 

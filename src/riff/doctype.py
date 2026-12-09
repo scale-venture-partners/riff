@@ -40,7 +40,11 @@ DOC_TYPES: dict[str, object] = {
     "review": "A review of a product, place, service, or work.",
     "press_release": "A press release announcing news in a formal, third-person style.",
     "resume": "A resume or CV listing experience, skills, and education.",
-    "script": "A script or screenplay with dialogue and stage or scene directions.",
+    "script": {"what": "A script or screenplay with dialogue and stage or scene directions",
+               "not_for": "Narration for a video or demo, or remarks a presenter says to an audience"},
+    "speech": "Prepared remarks said aloud to a live audience: a keynote, town hall, toast, pitch, or the talk "
+              "track a presenter says over slides.",
+    "voiceover": "Narration read over visuals in a recorded product demo, explainer, webinar, or screencast.",
     "poem": "A poem or verse.",
     "notes": "Rough notes, an outline, or a bulleted list rather than finished prose.",
     "presentation": "A slide deck: short titles, labels and bullets on slides, often with a cover and a closing slide.",
@@ -48,6 +52,10 @@ DOC_TYPES: dict[str, object] = {
 }
 
 TYPE_NAMES: tuple[str, ...] = tuple(DOC_TYPES)
+
+# Types written to be heard, not read. Rules about the page (sentence length, signposting, visual
+# references) gate on this tuple.
+SPOKEN_TYPES: tuple[str, ...] = ("speech", "voiceover")
 
 
 @dataclass(frozen=True)

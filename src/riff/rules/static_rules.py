@@ -19,6 +19,7 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING
 
+from riff.doctype import SPOKEN_TYPES
 from riff.extract import Document
 from riff.rules.base import Finding, finding, regex_matches, snippet_of, static_rule
 from riff.textutil import split_sentences, word_count, words
@@ -175,7 +176,7 @@ def out_of_order_parts(doc: Document, settings: Settings) -> list[Finding]:
              category="Clarity", source=WILLIAMS,
              explanation="Williams, Lesson 9: long sentences lose the reader. Default limit 45 words (max_sentence_words). "
              "This is arithmetic, which the model does not do reliably, so it stays in code.",
-             examples=(), scope="document")
+             examples=(), scope="document", skip_for=SPOKEN_TYPES)
 def long_sentence(doc: Document, settings: Settings) -> list[Finding]:
     limit = settings.max_sentence_words
     out = []
@@ -330,3 +331,71 @@ def conclusion_closers(doc: Document, settings: Settings) -> list[Finding]:
         return []
     return [finding("CLR007", doc, b, f"closing sentence is a takeaway ({len(hits)} of {len(paragraphs)} paragraphs)",
                     snippet=snippet_of(last)) for b, last in hits]
+
+
+# ---------------------------------------------------------------- spoken formats
+
+# Said at about 150 words a minute, 25 words is ten seconds without a breath.
+_SPOKEN_SENTENCE_LIMIT = 25
+
+
+@static_rule("CLR016", "long-spoken-sentence", "Sentence too long to say in one breath",
+             category="Clarity", source="Noonan, On Speaking Well; Block, Sound Reporting (NPR)",
+             applies_to=SPOKEN_TYPES, scope="document",
+             explanation="Spoken sentences run shorter than written ones: past about 25 words (ten seconds at "
+             "a normal pace) a speaker runs out of breath and a listener loses the start. The 25-word limit is "
+             "riff's heuristic, not a figure from the sources, which agree on short, plain sentences. It "
+             "replaces CLR001's limit for speeches and voiceovers.",
+             examples=())
+def long_spoken_sentence(doc: Document, settings: Settings) -> list[Finding]:
+    out = []
+    for block in doc.prose:
+        for s in split_sentences(block.text):
+            n = word_count(s.text)
+            if n > _SPOKEN_SENTENCE_LIMIT:
+                out.append(finding("CLR016", doc, block, f"sentence is {n} words (spoken limit {_SPOKEN_SENTENCE_LIMIT})",
+                                   snippet=snippet_of(s.text)))
+    return out
+
+
+_PAGE_ONLY = re.compile(
+    r"https?://\S+|\bwww\.\S+|\b(?:e\.g\.|i\.e\.|etc\.|viz\.)|\bsee (?:the )?(?:below|above|table|figure|appendix)\b"
+    r"|\bas (?:shown|seen|listed|noted) (?:below|above)\b|\bthe (?:following|below) (?:table|list|chart)\b",
+    re.I,
+)
+
+
+@static_rule("RIF011", "written-for-the-eye", "Spoken script uses URLs, 'e.g.', or 'see below' that cannot be heard",
+             category="Formatting", source="Block, Sound Reporting (NPR); Noonan, On Speaking Well",
+             applies_to=SPOKEN_TYPES,
+             explanation="A listener cannot see a URL, an 'e.g.', or 'see below'. Say it the way a person would "
+             "('for example', 'on the next slide'), or put the link on screen and say where to find it.",
+             examples=("See the table below for details, e.g. pricing at https://example.com/plans.",))
+def written_for_the_eye(doc: Document, settings: Settings) -> list[Finding]:
+    out = []
+    for block in doc.prose:
+        m = _PAGE_ONLY.search(block.text)
+        if m:
+            out.append(finding("RIF011", doc, block, f"written for the eye ('{m.group(0)}'); say it so a listener can follow",
+                               snippet=snippet_of(block.text)))
+    return out
+
+
+@static_rule("CLR017", "over-target-length", "Spoken script runs longer than the target time",
+             category="Clarity", source="Practitioner voiceover guides: read aloud with a stopwatch; 130-160 words a minute",
+             applies_to=SPOKEN_TYPES, scope="document", default=False,
+             explanation="Estimates speaking time at speaking_wpm (default 150, inside the 130-160 range "
+             "practitioner guides give) and flags a script longer than target_minutes. Off by default and "
+             "silent until a target is set, because only the slot or the stage time defines 'too long'. "
+             "Confirm with a real read-aloud.",
+             examples=())
+def over_target_length(doc: Document, settings: Settings) -> list[Finding]:
+    if settings.target_minutes is None or not doc.prose:
+        return []
+    minutes = doc.word_count / settings.speaking_wpm
+    if minutes <= settings.target_minutes:
+        return []
+    return [finding("CLR017", doc, doc.prose[0],
+                    f"about {minutes:.1f} minutes at {settings.speaking_wpm} words a minute "
+                    f"(target {settings.target_minutes:g})",
+                    snippet=snippet_of(doc.prose[0].text))]
