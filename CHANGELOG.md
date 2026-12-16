@@ -7,9 +7,10 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
-- `python -m riff.bench`: compare decision models on riff's questions over public human-vs-ChatGPT text
-  (HC3, CC-BY-SA, downloaded to a cache, not vendored). Reports AUC, TPR/FPR at each rule's threshold, Brier
-  for a plain "AI-generated?" anchor question, and refusal/error counts per model.
+- `python -m riff.bench`: compare decision models on writing that readers and editors have judged. Strunk's 1918
+  bad/good pairs (public domain) scored per rule, PlainLanguage.gov before/after pairs (CC0) scored on the default
+  decision-model rules, and Wikipedia Featured Article leads as a false-positive control. No label comes from a
+  model; refusals and errors are counted per model, and affected texts are excluded rather than scored.
 - Spoken formats. New document types `speech` (keynotes, town halls, a presenter's talk track) and
   `voiceover` (narration for a product demo or webinar). `JEV001` preamble, `JEV112` greeting and `CLR001`
   long sentence step aside for them; `CLR016` (25-word spoken sentence), `RIF011` (URLs, "e.g." and

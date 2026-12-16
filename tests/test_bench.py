@@ -1,88 +1,134 @@
-"""riff.bench: sampling, scoring and the run loop, against a fake decision model (no network)."""
+"""riff.bench: the vendored data, the scoring, and the run loop against a fake decision model (no network)."""
 
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 from pydantic_ai.exceptions import ModelAPIError
 from pydantic_ai.models.decision import DecisionResponse, NoulAnswer
 
 from riff import bench
-from riff.bench import Case, Result, auc, build_questions, read_hc3, run_model, sample_cases, score, thresholds
-
-LONG = " ".join(["word"] * 50)
-
-
-def test_auc():
-    assert auc([0.9, 0.8], [0.1, 0.2]) == 1.0
-    assert auc([0.1], [0.9]) == 0.0
-    assert auc([0.5], [0.5]) == 0.5
-    assert auc([], [0.5]) is None
+from riff.bench import Outcome, Pair, ask, load_pairs, pair_items, score_plain, score_strunk, score_wikipedia
+from riff.rules.base import REGISTRY
 
 
-def test_read_hc3_keeps_long_answers_with_labels(tmp_path):
-    path = tmp_path / "x.jsonl"
-    rows = [{"id": 7, "human_answers": [LONG, "too short"], "chatgpt_answers": [LONG]}]
-    path.write_text("\n".join(json.dumps(r) for r in rows))
-    cases = read_hc3(path, "x")
-    assert [(c.id, c.is_ai) for c in cases] == [("x/7/hu0", False), ("x/7/ch0", True)]
+def test_vendored_pairs_are_complete_and_sourced():
+    for name in ("strunk1918", "plainlanguage"):
+        rows = [json.loads(ln) for ln in (bench.DATA / f"{name}.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert len(rows) >= 20
+        assert len({r["id"] for r in rows}) == len(rows)
+        for r in rows:
+            assert r["bad"].strip() and r["good"].strip() and r["bad"] != r["good"]
+            assert r["source"] and r["url"].startswith("https://") and r["license"]
 
 
-def test_sample_is_balanced_and_seeded():
-    cases = [Case(f"h{i}", LONG, False) for i in range(20)] + [Case(f"a{i}", LONG, True) for i in range(5)]
-    a, b = sample_cases(cases, 10, seed=1), sample_cases(cases, 10, seed=1)
-    assert a == b
-    assert sum(c.is_ai for c in a) == 5 and sum(not c.is_ai for c in a) == 10
+def test_strunk_pairs_map_to_real_jev_rules():
+    from riff.rules import load_rules
+
+    load_rules()
+    for p in load_pairs("strunk1918"):
+        assert p.rules
+        assert all(REGISTRY[c].kind == "jev" for c in p.rules)
 
 
-def test_build_questions_uses_rule_question_and_rejects_non_jev():
-    qs = build_questions(("JEV010",))
-    assert set(qs) == {"ai_generated", "JEV010"}
-    assert "formulaic" in str(qs["JEV010"].instructions)
-    with pytest.raises(ValueError):
-        build_questions(("CLR001",))
+def test_pair_items_default_to_each_pairs_rules():
+    pairs = [Pair("a", "bad text", "good text", ("JEV403",))]
+    assert pair_items(pairs) == {"a#bad": ("bad text", ("JEV403",)), "a#good": ("good text", ("JEV403",))}
+    assert pair_items(pairs, ("X",))["a#bad"][1] == ("X",)
 
 
-def test_score_thresholds_and_missing():
-    cases = [Case("h1", LONG, False), Case("h2", LONG, False), Case("a1", LONG, True), Case("a2", LONG, True)]
-    result = Result(probs={
-        "h1": {"ai_generated": 0.1}, "h2": {"ai_generated": 0.6},
-        "a1": {"ai_generated": 0.9},  # a2 errored: absent
-    })
-    (row,) = score(result, cases, {"ai_generated": 0.5})
-    assert row.n == 3
-    assert row.auc == 1.0
-    assert row.tpr == 1.0 and row.fpr == 0.5
-    assert row.brier == pytest.approx((0.01 + 0.36 + 0.01) / 3)
+def _out(probs=None, findings=(), words=10):
+    return Outcome(probs or {}, list(findings), 0, words)
+
+
+def test_score_strunk_win_rate_and_separation():
+    pairs = [Pair("a", "", "", ("JEV403",)), Pair("b", "", "", ("JEV403",)), Pair("c", "", "", ("JEV403",))]
+    out = {
+        "a#bad": _out({"JEV403": 0.9}), "a#good": _out({"JEV403": 0.1}),   # win, separated
+        "b#bad": _out({"JEV403": 0.5}), "b#good": _out({"JEV403": 0.5}),   # tie
+        "c#bad": _out({}), "c#good": _out({"JEV403": 0.2}),                # unasked: skipped
+    }
+    assert score_strunk(pairs, out) == {"JEV403": (2, 0.75, 0.5)}
+
+
+def test_score_plain_counts_findings_and_top_probability():
+    pairs = [Pair("a", "", "", ()), Pair("b", "", "", ())]
+    out = {
+        "a#bad": _out({"X": 0.9}, ["X", "Y"], 100), "a#good": _out({"X": 0.2}, [], 50),
+        "b#bad": _out({"X": 0.3}, [], 100), "b#good": _out({"X": 0.3}, [], 100),
+    }
+    s = score_plain(pairs, out)
+    assert (s.n, s.excluded, s.worse, s.tie, s.better) == (2, 0, 1, 1, 0)
+    assert (s.per_100(0), s.per_100(1)) == (pytest.approx(1.0), 0.0)
+    assert (s.top_wins / s.n, s.tops[0] / s.n, s.tops[1] / s.n) == (0.75, pytest.approx(0.6), pytest.approx(0.25))
+    assert s.fired[0] == {"X": 1, "Y": 1} and s.fired[1] == {}
+
+
+def test_errored_texts_are_excluded_not_scored_as_quiet_or_tied():
+    pairs = [Pair("a", "", "", ())]
+    refused = Outcome({}, [], 1, 100)
+    s = score_plain(pairs, {"a#bad": refused, "a#good": _out(words=50)})
+    assert (s.n, s.excluded, s.tie) == (0, 1, 0)
+    w = score_wikipedia({"x": refused, "y": _out(findings=["JEV620"], words=500)})
+    assert (w.n, w.excluded, w.quiet) == (1, 1, 0.0)
+
+
+def test_score_wikipedia_density_quiet_share_and_top_rules():
+    out = {"a": _out(findings=["JEV620", "JEV620"], words=500), "b": _out(words=500)}
+    w = score_wikipedia(out)
+    assert (w.n, w.excluded, w.per_1000, w.quiet) == (2, 0, 2.0, 0.5)
+    assert w.top == [("JEV620", 2)]
 
 
 class FakeModel:
     model_name = "fake"
 
-    def __init__(self):
-        self.calls = 0
-
     async def decide(self, request, settings):
-        self.calls += 1
         if "boom" in request.state:
             raise ModelAPIError(model_name="fake", message="down")
-        hot = 0.9 if "robot" in request.state else 0.1
-        return DecisionResponse(answers={n: NoulAnswer(noul=hot) for n in request.questions}, model_name="fake")
+        p = 0.9 if "wordy" in request.state else 0.1
+        return DecisionResponse(answers={n: NoulAnswer(noul=p) for n in request.questions}, model_name="fake")
 
 
-async def test_run_model_counts_errors_and_collects_probs(monkeypatch):
-    fake = FakeModel()
-    monkeypatch.setattr(bench, "resolve_model", lambda name: fake)
+def test_ask_scores_findings_at_threshold_and_counts_errors(monkeypatch):
+    monkeypatch.setattr(bench, "resolve_model", lambda name: FakeModel())
     monkeypatch.setattr("riff.backend._MAX_RETRIES", 0)
-    cases = [Case("a", "robot text", True), Case("b", "plain text", False), Case("c", "boom", False)]
-    result = await run_model("fake", cases, build_questions(("JEV010",)))
-    assert result.errors == 1
-    assert result.probs["a"]["JEV010"] == 0.9 and result.probs["b"]["ai_generated"] == 0.1
-    assert thresholds(("JEV010",))["ai_generated"] == 0.5
+    hit = ask("a wordy sentence", ("JEV403",), "fake")
+    assert hit.probs == {"JEV403": 0.9} and hit.findings == ["JEV403"] and hit.errors == 0
+    assert ask("plain", ("JEV403",), "fake").findings == []
+    failed = ask("boom", ("JEV403",), "fake")
+    assert failed.errors == 1 and failed.probs == {}
 
 
-def test_render_lists_every_question():
-    rows = score(Result(probs={"a": {"ai_generated": 0.9}}), [Case("a", LONG, True)], {"ai_generated": 0.5})
-    out = bench.render({"m": (Result(), rows)}, 1)
-    assert "| m | ai_generated | 1/1 |" in out
+def test_featured_leads_are_cached(monkeypatch, tmp_path):
+    monkeypatch.setenv("RIFF_CACHE_DIR", str(tmp_path))
+    lead = " ".join(["word"] * 150)
+    calls = []
+
+    def fake_wiki(params):
+        calls.append(params["action"])
+        if params.get("list") == "categorymembers":
+            return {"query": {"categorymembers": [{"title": "A"}, {"title": "B"}]}}
+        pages = [{"title": t, "extract": lead, "revisions": [{"revid": 7}]} for t in params["titles"].split("|")]
+        return {"query": {"pages": pages}}
+
+    monkeypatch.setattr(bench, "_wiki", fake_wiki)
+    docs = bench.fetch_featured_leads(2, seed=0)
+    assert {d.id.split("@")[1] for d in docs} == {"7"} and len(docs) == 2
+    n = len(calls)
+    assert bench.fetch_featured_leads(2, seed=0) == docs and len(calls) == n
+
+
+def test_render_and_main_report_every_suite(monkeypatch, capsys):
+    plain = bench.PlainScore(n=3, excluded=1, worse=1, tie=1, better=1, findings=[3, 3], words=[600, 300])
+    plain.fired[0]["JEV403"] = 1
+    report = bench.Report("fake", errors=2, strunk={"JEV403": (5, 0.9, 0.4)}, plain=plain,
+                          wikipedia=bench.WikiScore(30, 2, 1.0, 0.67, [("JEV620", 5)]))
+    out = bench.render([report])
+    assert "JEV403 wordy-phrase" in out and "0.90 (0.40) n=5" in out
+    assert "3 (excluded 1) | 1 / 1 / 1" in out and "JEV620x5" in out and "fake=2" in out
+    monkeypatch.setattr(bench, "run_model", lambda *a, **k: report)
+    assert bench.main(["--model", "fake", "--suite", "strunk", "--json", str(Path("/dev/null"))]) == 0
+    assert "Strunk 1918 pairs" in capsys.readouterr().out

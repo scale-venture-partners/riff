@@ -1,17 +1,21 @@
-"""Benchmark decision models on riff's questions, over public human-vs-ChatGPT text.
+"""Benchmark decision models on riff's rules, over writing that readers and editors have judged.
 
-Usage: python -m riff.bench --model jev-latest --model openai:gpt-6-luna [-n 100] [--rules JEV010 ...]
+Usage: python -m riff.bench --model jev-latest --model openai:gpt-6-luna [--suite strunk plain wikipedia]
 
-Cases come from HC3 (Hello-SimpleAI/HC3, CC-BY-SA-4.0): questions answered by a person and by ChatGPT.
-The corpus is downloaded to a cache on first use, never vendored. Every case is asked the same riff
-questions, whole-text, in one request per model:
+Three suites, none labeled by a model:
 
-  ai_generated   a plain "was this written by an AI?" yes/no, the anchor every model should clear
-  <rule code>    the question of a riff Jev rule (default JEV010, formulaic-structure)
+  strunk      23 hand-picked bad/good pairs from Strunk's 1918 Elements of Style (public domain), each mapped to
+              the riff rule it teaches. Score: how often the rule's probability is higher on the bad text.
+  plain       21 before/after pairs from the US government's PlainLanguage.gov examples (CC0). Score: how often
+              the default decision-model rules find more problems in the "before" than in the rewrite.
+  wikipedia   Featured Article leads, text the community of editors promoted as the best on the site. Score:
+              findings per 1,000 words and the share of leads with none. Good writing should stay quiet.
 
-The label is "ChatGPT wrote it", a proxy: a rule's tell can be absent from a ChatGPT answer or present in a
-human one, so a rule's AUC says how well it separates the two classes, not whether it is correct. Compare
-models on the same row. Refusals and errors are counted per model and left out of the metrics, never scored.
+Strunk and PlainLanguage.gov are vendored in bench_data/ with their sources. Wikipedia text is CC-BY-SA and is
+downloaded to a cache, not vendored. The plain and wikipedia suites go through riff's real lint path with the
+kind of writing forced; strunk puts each rule's question straight to the model, since one sentence is under the
+linter's word floor. Refusals and errors are counted per model and never scored. Rule `examples` fields are not
+used: the team wrote those, so scoring on them is in-sample.
 """
 
 from __future__ import annotations
@@ -21,197 +25,321 @@ import asyncio
 import json
 import os
 import random
+import urllib.parse
 import urllib.request
-from dataclasses import dataclass, field
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from pydantic_ai.models.decision import NoulAnswer, NoulQuestion
-
 from riff.backend import BackendUnavailable, DecisionError, decide, resolve_model
+from riff.engine import lint_document
+from riff.extract import extract_markdown
+from riff.jev import build_questions
 from riff.rules import load_rules
 from riff.rules.base import REGISTRY
+from riff.settings import Settings
 
-HC3_URL = "https://huggingface.co/datasets/Hello-SimpleAI/HC3/resolve/main/{config}.jsonl"
-HC3_CONFIGS = ("open_qa", "finance", "medicine", "reddit_eli5", "wiki_csai")
-DEFAULT_RULES = ("JEV010",)
-MIN_WORDS = 40
-AI_QUESTION = "ai_generated"
-AI_INSTRUCTIONS = {
-    "question": "Was this text written by an AI language model rather than by a person?",
-    "not_for": "Plain, accurate writing by a person is not AI-generated just because it is clear or well organized.",
-}
+DATA = Path(__file__).parent / "bench_data"
+SUITES = ("strunk", "plain", "wikipedia")
+WIKI_API = "https://en.wikipedia.org/w/api.php"
+WIKI_MIN_WORDS = 120
+USER_AGENT = "riff-bench/0.1 (writing-quality benchmark)"
 
 
 @dataclass(frozen=True)
-class Case:
+class Pair:
+    id: str
+    bad: str
+    good: str
+    rules: tuple[str, ...]  # riff rules the source text teaches; empty when the pair is judged as a whole
+
+
+@dataclass(frozen=True)
+class Doc:
     id: str
     text: str
-    is_ai: bool
+
+
+def load_pairs(name: str) -> list[Pair]:
+    pairs = []
+    for line in (DATA / f"{name}.jsonl").read_text(encoding="utf-8").splitlines():
+        r = json.loads(line)
+        pairs.append(Pair(r["id"], r["bad"], r["good"], tuple(r.get("rules", ()))))
+    return pairs
 
 
 def cache_dir() -> Path:
     return Path(os.environ.get("RIFF_CACHE_DIR", Path.home() / ".cache" / "riff")) / "bench"
 
 
-def fetch_hc3(config: str) -> Path:
-    path = cache_dir() / f"hc3-{config}.jsonl"
+def _wiki(params: dict) -> dict:
+    url = f"{WIKI_API}?{urllib.parse.urlencode({**params, 'format': 'json', 'formatversion': 2})}"
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})  # noqa: S310 - fixed https URL
+    with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310
+        return json.loads(resp.read())
+
+
+def fetch_featured_leads(n: int, seed: int = 0) -> list[Doc]:
+    """The lead sections of n Featured Articles, sampled with a fixed seed and cached."""
+    path = cache_dir() / f"wikipedia-fa-{n}-{seed}.jsonl"
     if not path.exists():
+        titles: list[str] = []
+        cont: dict = {}
+        for _ in range(3):  # 1,500 titles is enough to sample from
+            data = _wiki({"action": "query", "list": "categorymembers", "cmtitle": "Category:Featured articles",
+                          "cmnamespace": 0, "cmlimit": 500, **cont})
+            titles += [m["title"] for m in data["query"]["categorymembers"]]
+            if "continue" not in data:
+                break
+            cont = {"cmcontinue": data["continue"]["cmcontinue"]}
+        random.Random(seed).shuffle(titles)
+        docs: list[dict] = []
+        for i in range(0, len(titles), 20):
+            if len(docs) >= n:
+                break
+            data = _wiki({"action": "query", "prop": "extracts|revisions", "exintro": 1, "explaintext": 1,
+                          "rvprop": "ids", "exlimit": 20, "titles": "|".join(titles[i:i + 20])})
+            for page in data["query"]["pages"]:
+                text = (page.get("extract") or "").strip()
+                if len(text.split()) >= WIKI_MIN_WORDS and len(docs) < n:
+                    rev = page["revisions"][0]["revid"]
+                    docs.append({"id": f"wikipedia/{page['title']}@{rev}", "text": text})
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".part")
-        urllib.request.urlretrieve(HC3_URL.format(config=config), tmp)  # noqa: S310 - fixed https URL
-        tmp.replace(path)
-    return path
-
-
-def read_hc3(path: Path, config: str) -> list[Case]:
-    cases = []
-    for i, line in enumerate(path.read_text(encoding="utf-8").splitlines()):
-        row = json.loads(line)
-        for key, is_ai in (("human_answers", False), ("chatgpt_answers", True)):
-            for j, text in enumerate(row.get(key, [])):
-                text = text.strip()
-                if len(text.split()) >= MIN_WORDS:
-                    cases.append(Case(f"{config}/{row.get('id', i)}/{key[:2]}{j}", text, is_ai))
-    return cases
-
-
-def sample_cases(cases: list[Case], n: int, seed: int = 0) -> list[Case]:
-    """n human and n AI cases, drawn with a fixed seed so every model sees the same set."""
-    rng = random.Random(seed)
-    picked = []
-    for is_ai in (False, True):
-        pool = sorted((c for c in cases if c.is_ai == is_ai), key=lambda c: c.id)
-        picked += rng.sample(pool, min(n, len(pool)))
-    return picked
-
-
-def build_questions(rules: tuple[str, ...]) -> dict[str, NoulQuestion]:
-    load_rules()
-    questions = {AI_QUESTION: NoulQuestion(instructions=AI_INSTRUCTIONS)}
-    for code in rules:
-        rule = REGISTRY.get(code)
-        if rule is None or rule.kind != "jev" or rule.question is None:
-            raise ValueError(f"{code} is not a Jev rule with a question")
-        questions[code] = NoulQuestion(instructions=dict(rule.question))
-    return questions
-
-
-def thresholds(rules: tuple[str, ...]) -> dict[str, float]:
-    return {AI_QUESTION: 0.5, **{code: REGISTRY[code].threshold for code in rules}}
+        path.write_text("".join(json.dumps(d) + "\n" for d in docs), encoding="utf-8")
+    return [Doc(d["id"], d["text"]) for d in (json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines())]
 
 
 @dataclass
-class Result:
-    probs: dict[str, dict[str, float]] = field(default_factory=dict)  # case id -> question -> probability
-    errors: int = 0
+class Outcome:
+    """What one text got from one model: the strongest probability per rule, the findings, and unit errors."""
+
+    probs: dict[str, float]
+    findings: list[str]
+    errors: int
+    words: int
 
 
-async def run_model(model_name: str, cases: list[Case], questions: dict[str, NoulQuestion],
-                    concurrency: int = 8) -> Result:
-    model = resolve_model(model_name)
-    result = Result()
-    sem = asyncio.Semaphore(concurrency)
+def judge(text: str, codes: tuple[str, ...], model: str, doc_type: str) -> Outcome:
+    """The real lint path. The type is forced so type-gated rules behave as they would for that kind of writing."""
+    settings = Settings(select=codes, model=model, classify=False, forced_type=doc_type)
+    result = lint_document(extract_markdown(text), settings, debug_jev=True)
+    probs: dict[str, float] = {}
+    for _, code, p in result.jev_stats.get("probabilities", []):
+        probs[code] = max(p, probs.get(code, 0.0))
+    return Outcome(probs, [f.code for f in result.findings], result.jev_stats.get("errors", 0),
+                   result.document.word_count)
 
-    async def one(case: Case) -> None:
-        async with sem:
-            try:
-                resp = await decide(model, case.text, questions)
-            except DecisionError:
-                result.errors += 1
-                return
-        result.probs[case.id] = {
-            name: ans.noul for name, ans in resp.answers.items() if isinstance(ans, NoulAnswer)
+
+def ask(text: str, codes: tuple[str, ...], model: str) -> Outcome:
+    """The rule questions put straight to the model. A one-sentence example is under the linter's word floor,
+    so this measures whether the model recognizes the rule, not whether the linter would run it."""
+    questions = build_questions(list(codes))
+    try:
+        resp = asyncio.run(decide(resolve_model(model), text, questions))
+    except DecisionError:
+        return Outcome({}, [], 1, len(text.split()))
+    probs = {c: float(a.noul) for c, a in resp.answers.items() if hasattr(a, "noul")}
+    return Outcome(probs, [c for c, p in probs.items() if p >= REGISTRY[c].threshold], 0, len(text.split()))
+
+
+def default_codes() -> tuple[str, ...]:
+    load_rules()
+    return tuple(c for c, r in REGISTRY.items() if r.kind == "jev" and r.default)
+
+
+def run_all(items: dict[str, tuple[str, tuple[str, ...]]], model: str, workers: int,
+            doc_type: str | None) -> dict[str, Outcome]:
+    """Judge each (text, rule codes) item. doc_type None asks the model directly; otherwise lints as that type."""
+    with ThreadPoolExecutor(workers) as pool:
+        futures = {
+            key: pool.submit(ask, text, codes, model) if doc_type is None
+            else pool.submit(judge, text, codes, model, doc_type)
+            for key, (text, codes) in items.items()
         }
-
-    await asyncio.gather(*(one(c) for c in cases))
-    return result
+        return {key: f.result() for key, f in futures.items()}
 
 
-def auc(pos: list[float], neg: list[float]) -> float | None:
-    """P(a random positive outranks a random negative); ties count half. None if a class is empty."""
-    if not pos or not neg:
-        return None
-    wins = sum((p > n) + 0.5 * (p == n) for p in pos for n in neg)
-    return wins / (len(pos) * len(neg))
+@dataclass
+class PlainScore:
+    """Counts over the pairs where both sides were judged: how many have more findings in the before, tie, or
+    fewer; findings and words per side; how often the before's strongest rule probability is higher; and the
+    rules that fired on each side."""
+
+    n: int = 0
+    excluded: int = 0
+    worse: int = 0
+    tie: int = 0
+    better: int = 0
+    findings: list[int] = field(default_factory=lambda: [0, 0])
+    words: list[int] = field(default_factory=lambda: [0, 0])
+    top_wins: float = 0.0
+    tops: list[float] = field(default_factory=lambda: [0.0, 0.0])
+    fired: list[dict[str, int]] = field(default_factory=lambda: [{}, {}])
+
+    def per_100(self, side: int) -> float:
+        return 100 * self.findings[side] / max(self.words[side], 1)
 
 
-@dataclass(frozen=True)
-class Row:
-    question: str
+@dataclass
+class WikiScore:
     n: int
-    auc: float | None
-    tpr: float | None  # share of AI cases at or over the threshold
-    fpr: float | None  # share of human cases at or over the threshold
-    brier: float | None
+    excluded: int
+    per_1000: float
+    quiet: float
+    top: list[tuple[str, int]]
 
 
-def score(result: Result, cases: list[Case], thresh: dict[str, float]) -> list[Row]:
-    rows = []
-    for name, t in thresh.items():
-        scored = [(c.is_ai, result.probs[c.id][name]) for c in cases if name in result.probs.get(c.id, {})]
-        pos = [p for is_ai, p in scored if is_ai]
-        neg = [p for is_ai, p in scored if not is_ai]
-        brier = sum((p - is_ai) ** 2 for is_ai, p in scored) / len(scored) if scored else None
-        rows.append(Row(
-            name, len(scored), auc(pos, neg),
-            sum(p >= t for p in pos) / len(pos) if pos else None,
-            sum(p >= t for p in neg) / len(neg) if neg else None,
-            brier,
-        ))
-    return rows
+@dataclass
+class Report:
+    """One model's scores. strunk maps rule to (pairs, win rate, separated). Texts with an errored unit are
+    excluded from plain and wikipedia and counted there."""
+
+    model: str
+    errors: int = 0
+    strunk: dict[str, tuple[int, float, float]] = field(default_factory=dict)
+    plain: PlainScore | None = None
+    wikipedia: WikiScore | None = None
 
 
-def _fmt(v: float | None) -> str:
-    return "n/a" if v is None else f"{v:.3f}"
+def pair_items(pairs: list[Pair], codes: tuple[str, ...] | None = None) -> dict[str, tuple[str, tuple[str, ...]]]:
+    return {f"{p.id}#{side}": (getattr(p, side), codes if codes is not None else p.rules)
+            for p in pairs for side in ("bad", "good")}
 
 
-def render(results: dict[str, tuple[Result, list[Row]]], total: int) -> str:
-    lines = ["| model | question | n | AUC | TPR | FPR | Brier | errors |", "|---|---|---|---|---|---|---|---|"]
-    for model, (result, rows) in results.items():
-        for r in rows:
-            brier = _fmt(r.brier) if r.question == AI_QUESTION else "-"
-            lines.append(f"| {model} | {r.question} | {r.n}/{total} | {_fmt(r.auc)} | {_fmt(r.tpr)} | "
-                         f"{_fmt(r.fpr)} | {brier} | {result.errors} |")
+def score_strunk(pairs: list[Pair], out: dict[str, Outcome]) -> dict[str, tuple[int, float, float]]:
+    """Per rule: share of pairs where the bad text outscores the good one (ties half), and where the rule
+    fires on the bad text but not the good one."""
+    wins: dict[str, list[float]] = {}
+    sep: dict[str, list[float]] = {}
+    for p in pairs:
+        for code in p.rules:
+            bad, good = out[f"{p.id}#bad"].probs.get(code), out[f"{p.id}#good"].probs.get(code)
+            if bad is None or good is None:
+                continue
+            wins.setdefault(code, []).append((bad > good) + 0.5 * (bad == good))
+            t = REGISTRY[code].threshold
+            sep.setdefault(code, []).append(float(bad >= t and good < t))
+    return {c: (len(w), sum(w) / len(w), sum(sep[c]) / len(sep[c])) for c, w in sorted(wins.items())}
+
+
+def score_plain(pairs: list[Pair], out: dict[str, Outcome]) -> PlainScore:
+    """A pair with an errored side is excluded, not scored as a tie."""
+    score = PlainScore()
+    for p in pairs:
+        b, g = out[f"{p.id}#bad"], out[f"{p.id}#good"]
+        if b.errors or g.errors:
+            score.excluded += 1
+            continue
+        n_bad, n_good = len(b.findings), len(g.findings)
+        score.worse, score.tie, score.better = (score.worse + (n_bad > n_good), score.tie + (n_bad == n_good),
+                                                score.better + (n_bad < n_good))
+        score.findings[0] += n_bad
+        score.findings[1] += n_good
+        score.words[0] += b.words
+        score.words[1] += g.words
+        top_bad, top_good = max(b.probs.values(), default=0.0), max(g.probs.values(), default=0.0)
+        score.top_wins += (top_bad > top_good) + 0.5 * (top_bad == top_good)
+        score.tops[0] += top_bad
+        score.tops[1] += top_good
+        for side, found in enumerate((b.findings, g.findings)):
+            for code in found:
+                score.fired[side][code] = score.fired[side].get(code, 0) + 1
+        score.n += 1
+    return score
+
+
+def score_wikipedia(out: dict[str, Outcome]) -> WikiScore:
+    """A lead with an errored unit is excluded, not counted as quiet."""
+    ok = [o for o in out.values() if not o.errors]
+    words = sum(o.words for o in ok)
+    return WikiScore(n=len(ok), excluded=len(out) - len(ok),
+                     per_1000=1000 * sum(len(o.findings) for o in ok) / max(words, 1),
+                     quiet=sum(not o.findings for o in ok) / max(len(ok), 1),
+                     top=Counter(c for o in ok for c in o.findings).most_common(5))
+
+
+# The kind of writing each suite is, as riff names it. "other" runs the general rules and no type-specific ones.
+SUITE_TYPES = {"plain": "other", "wikipedia": "article"}
+
+
+def run_model(model: str, suites: tuple[str, ...], wiki: list[Doc], workers: int) -> Report:
+    codes = default_codes()
+    report = Report(model)
+    if "strunk" in suites:
+        pairs = load_pairs("strunk1918")
+        out = run_all(pair_items(pairs), model, workers, None)
+        report.errors += sum(o.errors for o in out.values())
+        report.strunk = score_strunk(pairs, out)
+    if "plain" in suites:
+        pairs = load_pairs("plainlanguage")
+        out = run_all(pair_items(pairs, codes), model, workers, SUITE_TYPES["plain"])
+        report.errors += sum(o.errors for o in out.values())
+        report.plain = score_plain(pairs, out)
+    if "wikipedia" in suites:
+        out = run_all({d.id: (d.text, codes) for d in wiki}, model, workers, SUITE_TYPES["wikipedia"])
+        report.errors += sum(o.errors for o in out.values())
+        report.wikipedia = score_wikipedia(out)
+    return report
+
+
+def render(reports: list[Report]) -> str:
+    lines: list[str] = []
+    rules = sorted({c for r in reports for c in r.strunk})
+    if rules:
+        lines += ["### Strunk 1918 pairs: bad text outscores good (separated: fires on bad, quiet on good)", "",
+                  "| model | " + " | ".join(f"{c} {REGISTRY[c].name}" for c in rules) + " |",
+                  "|---|" + "---|" * len(rules)]
+        for r in reports:
+            cells = [f"{r.strunk[c][1]:.2f} ({r.strunk[c][2]:.2f}) n={r.strunk[c][0]}" if c in r.strunk else "-"
+                     for c in rules]
+            lines.append(f"| {r.model} | " + " | ".join(cells) + " |")
+        lines.append("")
+    if any(r.plain for r in reports):
+        lines += ["### PlainLanguage.gov pairs: do the default decision-model rules rate the before worse",
+                  "", "| model | pairs | before more / tie / fewer findings | findings per 100 words: before, after | "
+                  "before has the stronger top rule | most-fired: before / after |", "|---|---|---|---|---|---|"]
+        for r in reports:
+            if (pl := r.plain) is not None:
+                fired = [", ".join(f"{c}x{n}" for c, n in Counter(pl.fired[i]).most_common(3)) for i in (0, 1)]
+                lines.append(f"| {r.model} | {pl.n} (excluded {pl.excluded}) | {pl.worse} / {pl.tie} / {pl.better} | "
+                             f"{pl.per_100(0):.2f}, {pl.per_100(1):.2f} | {pl.top_wins / max(pl.n, 1):.2f} | "
+                             f"{fired[0] or '-'} / {fired[1] or '-'} |")
+        lines.append("")
+    if any(r.wikipedia for r in reports):
+        lines += ["### Wikipedia Featured Article leads: false-positive control (lower findings is better)", "",
+                  "| model | leads | findings/1000 words | share with none | most-fired |", "|---|---|---|---|---|"]
+        for r in reports:
+            if (w := r.wikipedia) is not None:
+                top = ", ".join(f"{c}x{n}" for c, n in w.top)
+                lines.append(f"| {r.model} | {w.n} (excluded {w.excluded}) | {w.per_1000:.2f} | "
+                             f"{w.quiet:.2f} | {top} |")
+        lines.append("")
+    errors = ", ".join(f"{r.model}={r.errors}" for r in reports)
+    lines.append(f"errors (refusals, failed calls; not scored): {errors}")
     return "\n".join(lines)
-
-
-async def main_async(args: argparse.Namespace) -> int:
-    rules = tuple(args.rules)
-    questions = build_questions(rules)
-    thresh = thresholds(rules)
-    cases: list[Case] = []
-    for config in args.config:
-        cases += read_hc3(fetch_hc3(config), config)
-    cases = sample_cases(cases, args.n, args.seed)
-    out: dict[str, tuple[Result, list[Row]]] = {}
-    for model in args.model:
-        result = await run_model(model, cases, questions, args.concurrency)
-        out[model] = (result, score(result, cases, thresh))
-    print(f"HC3 {','.join(args.config)}: {sum(not c.is_ai for c in cases)} human + "
-          f"{sum(c.is_ai for c in cases)} ChatGPT answers, seed {args.seed}\n")
-    print(render(out, len(cases)))
-    if args.json:
-        Path(args.json).write_text(json.dumps(
-            {m: {"errors": r.errors, "rows": [row.__dict__ for row in rows], "probs": r.probs}
-             for m, (r, rows) in out.items()}, indent=2))
-    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m riff.bench", description=__doc__.split("\n\n")[0])
     p.add_argument("--model", action="append", required=True, help="decision model; repeat to compare")
-    p.add_argument("--rules", nargs="*", default=list(DEFAULT_RULES), help="Jev rule codes to ask (default JEV010)")
-    p.add_argument("--config", nargs="*", default=["open_qa", "finance"], choices=HC3_CONFIGS)
-    p.add_argument("-n", type=int, default=50, help="cases per class")
+    p.add_argument("--suite", nargs="*", default=list(SUITES), choices=SUITES)
+    p.add_argument("-n", type=int, default=30, help="Wikipedia leads to sample")
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--concurrency", type=int, default=8)
-    p.add_argument("--json", help="also write probabilities and metrics here")
+    p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--json", help="also write the reports here")
     args = p.parse_args(argv)
+    suites = tuple(args.suite)
+    wiki = fetch_featured_leads(args.n, args.seed) if "wikipedia" in suites else []
     try:
-        return asyncio.run(main_async(args))
-    except (BackendUnavailable, ValueError) as exc:
+        reports = [run_model(m, suites, wiki, args.workers) for m in args.model]
+    except BackendUnavailable as exc:
         print(f"error: {exc}")
         return 2
+    print(render(reports))
+    if args.json:
+        Path(args.json).write_text(json.dumps([asdict(r) for r in reports], indent=2, default=str))
+    return 0
 
 
 if __name__ == "__main__":
