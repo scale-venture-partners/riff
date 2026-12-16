@@ -7,6 +7,9 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- `python -m riff.bench`: compare decision models on riff's questions over public human-vs-ChatGPT text
+  (HC3, CC-BY-SA, downloaded to a cache, not vendored). Reports AUC, TPR/FPR at each rule's threshold, Brier
+  for a plain "AI-generated?" anchor question, and refusal/error counts per model.
 - Spoken formats. New document types `speech` (keynotes, town halls, a presenter's talk track) and
   `voiceover` (narration for a product demo or webinar). `JEV001` preamble, `JEV112` greeting and `CLR001`
   long sentence step aside for them; `CLR016` (25-word spoken sentence), `RIF011` (URLs, "e.g." and
