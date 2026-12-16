@@ -64,15 +64,16 @@ def test_score_plain_counts_findings_and_top_probability():
     s = score_plain(pairs, out)
     assert (s.n, s.excluded, s.worse, s.tie, s.better) == (2, 0, 1, 1, 0)
     assert (s.per_100(0), s.per_100(1)) == (pytest.approx(1.0), 0.0)
-    assert (s.top_wins / s.n, s.tops[0] / s.n, s.tops[1] / s.n) == (0.75, pytest.approx(0.6), pytest.approx(0.25))
+    assert (s.top_worse, s.top_tie, s.top_better) == (1, 1, 0)
+    assert (s.tops[0] / s.n, s.tops[1] / s.n) == (pytest.approx(0.6), pytest.approx(0.25))
     assert s.fired[0] == {"X": 1, "Y": 1} and s.fired[1] == {}
-    assert s.sign_p() == 1.0
+    assert s.sign_p() == 1.0 and bench.PlainScore(top_worse=1).sign_p() == 1.0
 
 
 def test_sign_test():
-    assert bench.PlainScore(worse=8, better=0).sign_p() == pytest.approx(2 / 256)
-    assert bench.PlainScore(worse=3, better=3).sign_p() == 1.0
-    assert bench.PlainScore(tie=5).sign_p() is None
+    assert bench.PlainScore(top_worse=8, top_better=0).sign_p() == pytest.approx(2 / 256)
+    assert bench.PlainScore(top_worse=3, top_better=3).sign_p() == 1.0
+    assert bench.PlainScore(top_tie=5).sign_p() is None
 
 
 def test_errored_texts_are_excluded_not_scored_as_quiet_or_tied():
@@ -131,7 +132,8 @@ def test_featured_leads_are_cached(monkeypatch, tmp_path):
 
 
 def test_render_and_main_report_every_suite(monkeypatch, capsys):
-    plain = bench.PlainScore(n=3, excluded=1, worse=1, tie=1, better=1, findings=[3, 3], words=[600, 300])
+    plain = bench.PlainScore(n=3, excluded=1, worse=1, tie=1, better=1, top_worse=1, top_tie=1, top_better=1,
+                             findings=[3, 3], words=[600, 300])
     plain.fired[0]["JEV403"] = 1
     report = bench.Report("fake", errors=2, strunk={"JEV403": (5, 0.9, 0.4)},
                           pairs={"plain": plain, "wikievolve/peacock": plain},
@@ -183,3 +185,27 @@ def test_wikievolve_pairs_use_pos_against_neg_post_and_are_cached(monkeypatch, t
     assert [p.id.split("/")[1] for p in pairs] == ["advert", "peacock"]
     assert all("best company ever" in p.bad and "best company ever" not in p.good for p in pairs)
     assert bench.fetch_wikievolve_pairs(2, seed=0) == pairs and len(downloads) == 1
+
+
+def test_split_is_a_stable_halving_by_id():
+    ids = [f"item/{i}" for i in range(400)]
+    dev = [i for i in ids if bench.in_split(i, "dev")]
+    test = [i for i in ids if bench.in_split(i, "test")]
+    assert len(dev) + len(test) == 400 and not set(dev) & set(test)
+    assert 150 < len(dev) < 250
+    assert all(bench.in_split(i, "all") for i in ids)
+    assert bench.split_of("item/1") == bench.split_of("item/1")
+
+
+def test_repeats_label_each_run(monkeypatch, capsys):
+    monkeypatch.setattr(bench, "run_model", lambda *a, **k: bench.Report("fake", strunk={"JEV403": (1, 1.0, 1.0)}))
+    assert bench.main(["--model", "fake", "--suite", "strunk", "--repeats", "2"]) == 0
+    out = capsys.readouterr().out
+    assert "fake #1" in out and "fake #2" in out
+
+
+def test_score_plain_ranks_on_focus_rules_only():
+    pairs = [Pair("a", "", "", ())]
+    out = {"a#bad": _out({"F": 0.2, "Z": 0.9}), "a#good": _out({"F": 0.6, "Z": 0.1})}
+    assert score_plain(pairs, out).top_worse == 1
+    assert score_plain(pairs, out, focus=("F",)).top_better == 1

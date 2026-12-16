@@ -6,12 +6,17 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- `JEV001` (preamble) no longer fires on a lead-in ending in a colon that introduces a list of conditions, steps or
+  items ("Applicants must meet these conditions:"). On the benchmark's held-out half it dropped from 5 texts to 2.
+
 ### Added
 - `python -m riff.bench`: compare decision models on writing that readers and editors have judged. Strunk's 1918
   bad/good pairs (public domain) scored per rule, PlainLanguage.gov before/after pairs (CC0) scored on the default
   decision-model rules, Wikipedia revisions tagged advert, peacock, weasel or fanpov against their rewrites (WikiEvolve), and Wikipedia
   Featured Article leads as a false-positive control. No label comes from a
-  model; refusals and errors are counted per model, and affected texts are excluded rather than scored.
+  model; refusals and errors are counted per model, and affected texts are excluded rather than scored. `--split`
+  tunes on a fixed dev half and reports on the test half; `--repeats` runs each model again to show its variance.
 - Spoken formats. New document types `speech` (keynotes, town halls, a presenter's talk track) and
   `voiceover` (narration for a product demo or webinar). `JEV001` preamble, `JEV112` greeting and `CLR001`
   long sentence step aside for them; `CLR016` (25-word spoken sentence), `RIF011` (URLs, "e.g." and

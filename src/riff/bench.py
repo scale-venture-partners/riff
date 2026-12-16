@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import math
 import os
@@ -66,6 +67,18 @@ class Pair:
 class Doc:
     id: str
     text: str
+
+
+SPLITS = ("dev", "test", "all")
+
+
+def split_of(item_id: str) -> str:
+    """A fixed half of the data by hash of the id, so a rule can be tuned on dev and judged on test."""
+    return "dev" if hashlib.sha256(item_id.encode()).digest()[0] % 2 == 0 else "test"
+
+
+def in_split(item_id: str, split: str) -> bool:
+    return split == "all" or split_of(item_id) == split
 
 
 def load_pairs(name: str) -> list[Pair]:
@@ -192,6 +205,7 @@ def judge(text: str, codes: tuple[str, ...], model: str, doc_type: str) -> Outco
 def ask(text: str, codes: tuple[str, ...], model: str) -> Outcome:
     """The rule questions put straight to the model. A one-sentence example is under the linter's word floor,
     so this measures whether the model recognizes the rule, not whether the linter would run it."""
+    load_rules()
     questions = build_questions(list(codes))
     try:
         resp = asyncio.run(decide(resolve_model(model), text, questions))
@@ -220,9 +234,10 @@ def run_all(items: dict[str, tuple[str, tuple[str, ...]]], model: str, workers: 
 
 @dataclass
 class PlainScore:
-    """Counts over the pairs where both sides were judged: how many have more findings in the before, tie, or
-    fewer; findings and words per side; how often the before's strongest rule probability is higher; and the
-    rules that fired on each side."""
+    """Counts over the pairs where both sides were judged. Primary: how often the bad side's strongest rule
+    probability is higher, tied, or lower (a rank, so it does not depend on a model's thresholds). Secondary:
+    how many pairs have more, equal or fewer findings in the bad side, findings and words per side, and the rules
+    that fired on each side."""
 
     n: int = 0
     excluded: int = 0
@@ -231,7 +246,9 @@ class PlainScore:
     better: int = 0
     findings: list[int] = field(default_factory=lambda: [0, 0])
     words: list[int] = field(default_factory=lambda: [0, 0])
-    top_wins: float = 0.0
+    top_worse: int = 0
+    top_tie: int = 0
+    top_better: int = 0
     tops: list[float] = field(default_factory=lambda: [0.0, 0.0])
     fired: list[dict[str, int]] = field(default_factory=lambda: [{}, {}])
 
@@ -239,8 +256,9 @@ class PlainScore:
         return 100 * self.findings[side] / max(self.words[side], 1)
 
     def sign_p(self) -> float | None:
-        """Two-sided exact sign test over the untied pairs: could this split come from a coin flip? None if all tie."""
-        n, k = self.worse + self.better, min(self.worse, self.better)
+        """Two-sided exact sign test over pairs whose strongest rule probability differs: could that split come from a
+        coin flip? None if all tie."""
+        n, k = self.top_worse + self.top_better, min(self.top_worse, self.top_better)
         if n == 0:
             return None
         return min(1.0, 2 * sum(math.comb(n, i) for i in range(k + 1)) / 2**n)
@@ -289,8 +307,9 @@ def score_strunk(pairs: list[Pair], out: dict[str, Outcome]) -> dict[str, tuple[
     return {c: (len(w), sum(w) / len(w), sum(sep[c]) / len(sep[c])) for c, w in sorted(wins.items())}
 
 
-def score_plain(pairs: list[Pair], out: dict[str, Outcome]) -> PlainScore:
-    """A pair with an errored side is excluded, not scored as a tie."""
+def score_plain(pairs: list[Pair], out: dict[str, Outcome], focus: tuple[str, ...] | None = None) -> PlainScore:
+    """A pair with an errored side is excluded, not scored as a tie. The strongest-rule rank looks at the focus
+    rules when given, else at every rule asked."""
     score = PlainScore()
     for p in pairs:
         b, g = out[f"{p.id}#bad"], out[f"{p.id}#good"]
@@ -304,8 +323,10 @@ def score_plain(pairs: list[Pair], out: dict[str, Outcome]) -> PlainScore:
         score.findings[1] += n_good
         score.words[0] += b.words
         score.words[1] += g.words
-        top_bad, top_good = max(b.probs.values(), default=0.0), max(g.probs.values(), default=0.0)
-        score.top_wins += (top_bad > top_good) + 0.5 * (top_bad == top_good)
+        top_bad, top_good = (max((o.probs.get(c, 0.0) for c in focus or o.probs), default=0.0) for o in (b, g))
+        score.top_worse += top_bad > top_good
+        score.top_tie += top_bad == top_good
+        score.top_better += top_bad < top_good
         score.tops[0] += top_bad
         score.tops[1] += top_good
         for side, found in enumerate((b.findings, g.findings)):
@@ -327,14 +348,18 @@ def score_wikipedia(out: dict[str, Outcome]) -> WikiScore:
 
 # The kind of writing each suite is, as riff names it. "other" runs the general rules and no type-specific ones.
 SUITE_TYPES = {"plain": "other", "wikievolve": "article", "wikipedia": "article"}
+# Rules chosen by what they ask (promotion, editorializing, inflated stakes) for the strongest-rule rank, before the
+# test split was scored. Other suites rank over every rule.
+FOCUS = {"wikievolve": ("JEV304", "JEV620", "JEV101")}
 
 
-def run_model(model: str, suites: tuple[str, ...], data: dict[str, list], workers: int) -> Report:
+def run_model(model: str, suites: tuple[str, ...], data: dict[str, list], workers: int,
+              split: str = "all") -> Report:
     """data holds the pairs for the plain and wikievolve suites and the leads for wikipedia."""
     codes = default_codes()
     report = Report(model)
     if "strunk" in suites:
-        pairs = load_pairs("strunk1918")
+        pairs = [p for p in load_pairs("strunk1918") if in_split(p.id, split)]
         out = run_all(pair_items(pairs), model, workers, None)
         report.errors += sum(o.errors for o in out.values())
         report.strunk = score_strunk(pairs, out)
@@ -349,7 +374,7 @@ def run_model(model: str, suites: tuple[str, ...], data: dict[str, list], worker
                        for kind in WIKIEVOLVE_KINDS}
         for name, pairs in groups.items():
             if pairs:
-                report.pairs[name] = score_plain(pairs, out)
+                report.pairs[name] = score_plain(pairs, out, FOCUS.get(suite))
     if "wikipedia" in suites:
         out = run_all({d.id: (d.text, codes) for d in data["wikipedia"]}, model, workers, SUITE_TYPES["wikipedia"])
         report.errors += sum(o.errors for o in out.values())
@@ -359,7 +384,8 @@ def run_model(model: str, suites: tuple[str, ...], data: dict[str, list], worker
 
 PAIR_TITLES = {
     "plain": "PlainLanguage.gov pairs: do the default decision-model rules rate the before worse than the rewrite",
-    "wikievolve": "WikiEvolve, all tags pooled: do they rate the promotional-tagged revision worse than its rewrite",
+    "wikievolve": "WikiEvolve, all tags pooled: do they rate the tagged revision worse than its rewrite "
+                  "(strongest of JEV304, JEV620, JEV101)",
     **{f"wikievolve/{kind}": f"WikiEvolve {kind} pairs: do they rate the revision tagged {kind} worse than its rewrite"
        for kind in WIKIEVOLVE_KINDS},
 }
@@ -380,17 +406,18 @@ def render(reports: list[Report]) -> str:
     for suite, title in PAIR_TITLES.items():
         if not any(suite in r.pairs for r in reports):
             continue
-        lines += [f"### {title}", "", "| model | pairs | bad more / tie / fewer findings | "
-                  "sign test p | findings per 100 words: bad, good | bad has the stronger top rule | "
-                  "most-fired: bad / good |",
+        lines += [f"### {title}", "",
+                  "| model | pairs | strongest rule: bad higher / tie / lower | sign test p | "
+                  "findings: bad more / tie / fewer | findings per 100 words: bad, good | most-fired: bad / good |",
                   "|---|---|---|---|---|---|---|"]
         for r in reports:
             if (pl := r.pairs.get(suite)) is not None:
                 fired = [", ".join(f"{c}x{n}" for c, n in Counter(pl.fired[i]).most_common(3)) for i in (0, 1)]
                 p_value = pl.sign_p()
-                lines.append(f"| {r.model} | {pl.n} (excluded {pl.excluded}) | {pl.worse} / {pl.tie} / {pl.better} | "
+                lines.append(f"| {r.model} | {pl.n} (excluded {pl.excluded}) | "
+                             f"{pl.top_worse} / {pl.top_tie} / {pl.top_better} | "
                              f"{'n/a' if p_value is None else f'{p_value:.3f}'} | "
-                             f"{pl.per_100(0):.2f}, {pl.per_100(1):.2f} | {pl.top_wins / max(pl.n, 1):.2f} | "
+                             f"{pl.worse} / {pl.tie} / {pl.better} | {pl.per_100(0):.2f}, {pl.per_100(1):.2f} | "
                              f"{fired[0] or '-'} / {fired[1] or '-'} |")
         lines.append("")
     if any(r.wikipedia for r in reports):
@@ -413,19 +440,29 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--suite", nargs="*", default=list(SUITES), choices=SUITES)
     p.add_argument("-n", type=int, default=30, help="Wikipedia leads and WikiEvolve pairs to sample")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--split", choices=SPLITS, default="test",
+                   help="tune rules on dev; report on test. -n counts before the split")
+    p.add_argument("--repeats", type=int, default=1, help="run each model this many times to show its variance")
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--json", help="also write the reports here")
     args = p.parse_args(argv)
     suites = tuple(args.suite)
     data: dict[str, list] = {}
+    keep = lambda items: [i for i in items if in_split(i.id, args.split)]  # noqa: E731
     if "plain" in suites:
-        data["plain"] = load_pairs("plainlanguage")
+        data["plain"] = keep(load_pairs("plainlanguage"))
     try:
         if "wikievolve" in suites:
-            data["wikievolve"] = fetch_wikievolve_pairs(args.n, args.seed)
+            data["wikievolve"] = keep(fetch_wikievolve_pairs(args.n, args.seed))
         if "wikipedia" in suites:
-            data["wikipedia"] = fetch_featured_leads(args.n, args.seed)
-        reports = [run_model(m, suites, data, args.workers) for m in args.model]
+            data["wikipedia"] = keep(fetch_featured_leads(args.n, args.seed))
+        reports = []
+        for model in args.model:
+            for i in range(args.repeats):
+                report = run_model(model, suites, data, args.workers, args.split)
+                if args.repeats > 1:
+                    report.model = f"{model} #{i + 1}"
+                reports.append(report)
     except BackendUnavailable as exc:
         print(f"error: {exc}")
         return 2

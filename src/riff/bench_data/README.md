@@ -19,6 +19,13 @@ Heath & Heath, Duarte, Alley, the AP Stylebook, and the 1959-and-later editions 
 Their examples are not copied into this repo. JEV503 (weak intensifiers) comes from White's later additions, so it has
 no public-domain Strunk examples beyond the one `very` / `rather` pair in rule 11.
 
+## Dev and test halves
+
+`python -m riff.bench` reports on the `test` half by default. Each item's half is a hash of its id, so it never
+moves. Tune rules on `--split dev`; report on `--split test`. The first rules were written and the first runs looked
+at before the split existed, so the split protects future tuning only. riff's questions and thresholds were tuned
+on Jev, so thresholded findings favor it; compare models on rank (the strongest-rule and win-rate columns).
+
 ## What the labels mean
 
 A label comes from the source (a textbook's "before" and "after", a community's Featured Article promotion),
