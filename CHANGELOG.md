@@ -9,7 +9,7 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 - `python -m riff.bench`: compare decision models on writing that readers and editors have judged. Strunk's 1918
   bad/good pairs (public domain) scored per rule, PlainLanguage.gov before/after pairs (CC0) scored on the default
-  decision-model rules, Wikipedia promotional-tag revisions against their rewrites (WikiEvolve), and Wikipedia
+  decision-model rules, Wikipedia revisions tagged advert, peacock, weasel or fanpov against their rewrites (WikiEvolve), and Wikipedia
   Featured Article leads as a false-positive control. No label comes from a
   model; refusals and errors are counted per model, and affected texts are excluded rather than scored.
 - Spoken formats. New document types `speech` (keynotes, town halls, a presenter's talk track) and

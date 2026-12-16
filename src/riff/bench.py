@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import random
 import urllib.parse
@@ -49,7 +50,7 @@ WIKI_API = "https://en.wikipedia.org/w/api.php"
 WIKI_MIN_WORDS = 120
 USER_AGENT = "riff-bench/0.1 (writing-quality benchmark)"
 WIKIEVOLVE_URL = "https://raw.githubusercontent.com/christinedekock11/wiki-evolve/main/data.zip"
-WIKIEVOLVE_KINDS = ("advert", "peacock")
+WIKIEVOLVE_KINDS = ("advert", "peacock", "weasel", "fanpov")
 LEAD_WORDS = 250
 
 
@@ -137,20 +138,22 @@ def wikitext_lead(wikitext: str, limit: int = LEAD_WORDS) -> str:
 def fetch_wikievolve_pairs(n: int, seed: int = 0) -> list[Pair]:
     """n pairs from WikiEvolve's test split: an article's revision labeled promotional, and a later revision of
     the same article after editors rewrote it. The 72 MB archive is downloaded once; the sample is cached."""
-    path = cache_dir() / f"wikievolve-{n}-{seed}.jsonl"
+    path = cache_dir() / f"wikievolve-{'-'.join(WIKIEVOLVE_KINDS)}-{n}-{seed}.jsonl"
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
         archive = path.parent / "wikievolve-data.zip"
         if not archive.exists():
             urllib.request.urlretrieve(WIKIEVOLVE_URL, archive)  # noqa: S310 - fixed https URL
         rng, rows = random.Random(seed), []
-        for kind in WIKIEVOLVE_KINDS:
+        for i, kind in enumerate(WIKIEVOLVE_KINDS):
             with zipfile.ZipFile(archive) as z, z.open(f"data/text_dataset_{kind}.json") as f:
                 articles = json.load(f)["test"]
             rng.shuffle(articles)
-            quota = n // len(WIKIEVOLVE_KINDS) + (n % len(WIKIEVOLVE_KINDS) if kind == WIKIEVOLVE_KINDS[0] else 0)
+            quota = n // len(WIKIEVOLVE_KINDS) + (i < n % len(WIKIEVOLVE_KINDS))
             kept = 0
             for revs in articles:
+                if kept >= quota:
+                    break
                 pos = next((r for r in revs if r["label"] == "pos"), None)
                 post = next((r for r in revs if r["label"] == "neg_post"), None)
                 if pos is None or post is None:
@@ -160,8 +163,6 @@ def fetch_wikievolve_pairs(n: int, seed: int = 0) -> list[Pair]:
                     key = f"wikievolve/{kind}/{pos['page_title']}@{pos['revision_timestamp']}"
                     rows.append({"id": key, "bad": bad, "good": good})
                     kept += 1
-                if kept >= quota:
-                    break
         path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
     return [Pair(r["id"], r["bad"], r["good"], ()) for r in rows]
@@ -236,6 +237,13 @@ class PlainScore:
 
     def per_100(self, side: int) -> float:
         return 100 * self.findings[side] / max(self.words[side], 1)
+
+    def sign_p(self) -> float | None:
+        """Two-sided exact sign test over the untied pairs: could this split come from a coin flip? None if all tie."""
+        n, k = self.worse + self.better, min(self.worse, self.better)
+        if n == 0:
+            return None
+        return min(1.0, 2 * sum(math.comb(n, i) for i in range(k + 1)) / 2**n)
 
 
 @dataclass
@@ -331,10 +339,17 @@ def run_model(model: str, suites: tuple[str, ...], data: dict[str, list], worker
         report.errors += sum(o.errors for o in out.values())
         report.strunk = score_strunk(pairs, out)
     for suite in ("plain", "wikievolve"):
-        if suite in suites:
-            out = run_all(pair_items(data[suite], codes), model, workers, SUITE_TYPES[suite])
-            report.errors += sum(o.errors for o in out.values())
-            report.pairs[suite] = score_plain(data[suite], out)
+        if suite not in suites:
+            continue
+        out = run_all(pair_items(data[suite], codes), model, workers, SUITE_TYPES[suite])
+        report.errors += sum(o.errors for o in out.values())
+        groups = {suite: data[suite]}
+        if suite == "wikievolve":
+            groups |= {f"wikievolve/{kind}": [p for p in data[suite] if p.id.split("/")[1] == kind]
+                       for kind in WIKIEVOLVE_KINDS}
+        for name, pairs in groups.items():
+            if pairs:
+                report.pairs[name] = score_plain(pairs, out)
     if "wikipedia" in suites:
         out = run_all({d.id: (d.text, codes) for d in data["wikipedia"]}, model, workers, SUITE_TYPES["wikipedia"])
         report.errors += sum(o.errors for o in out.values())
@@ -344,7 +359,9 @@ def run_model(model: str, suites: tuple[str, ...], data: dict[str, list], worker
 
 PAIR_TITLES = {
     "plain": "PlainLanguage.gov pairs: do the default decision-model rules rate the before worse than the rewrite",
-    "wikievolve": "WikiEvolve pairs: do they rate the promotional-tagged revision worse than the rewritten one",
+    "wikievolve": "WikiEvolve, all tags pooled: do they rate the promotional-tagged revision worse than its rewrite",
+    **{f"wikievolve/{kind}": f"WikiEvolve {kind} pairs: do they rate the revision tagged {kind} worse than its rewrite"
+       for kind in WIKIEVOLVE_KINDS},
 }
 
 
@@ -364,12 +381,15 @@ def render(reports: list[Report]) -> str:
         if not any(suite in r.pairs for r in reports):
             continue
         lines += [f"### {title}", "", "| model | pairs | bad more / tie / fewer findings | "
-                  "findings per 100 words: bad, good | bad has the stronger top rule | most-fired: bad / good |",
-                  "|---|---|---|---|---|---|"]
+                  "sign test p | findings per 100 words: bad, good | bad has the stronger top rule | "
+                  "most-fired: bad / good |",
+                  "|---|---|---|---|---|---|---|"]
         for r in reports:
             if (pl := r.pairs.get(suite)) is not None:
                 fired = [", ".join(f"{c}x{n}" for c, n in Counter(pl.fired[i]).most_common(3)) for i in (0, 1)]
+                p_value = pl.sign_p()
                 lines.append(f"| {r.model} | {pl.n} (excluded {pl.excluded}) | {pl.worse} / {pl.tie} / {pl.better} | "
+                             f"{'n/a' if p_value is None else f'{p_value:.3f}'} | "
                              f"{pl.per_100(0):.2f}, {pl.per_100(1):.2f} | {pl.top_wins / max(pl.n, 1):.2f} | "
                              f"{fired[0] or '-'} / {fired[1] or '-'} |")
         lines.append("")
