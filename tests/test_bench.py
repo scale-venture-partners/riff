@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import io
 import json
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -124,11 +126,53 @@ def test_featured_leads_are_cached(monkeypatch, tmp_path):
 def test_render_and_main_report_every_suite(monkeypatch, capsys):
     plain = bench.PlainScore(n=3, excluded=1, worse=1, tie=1, better=1, findings=[3, 3], words=[600, 300])
     plain.fired[0]["JEV403"] = 1
-    report = bench.Report("fake", errors=2, strunk={"JEV403": (5, 0.9, 0.4)}, plain=plain,
+    report = bench.Report("fake", errors=2, strunk={"JEV403": (5, 0.9, 0.4)},
+                          pairs={"plain": plain, "wikievolve": plain},
                           wikipedia=bench.WikiScore(30, 2, 1.0, 0.67, [("JEV620", 5)]))
     out = bench.render([report])
     assert "JEV403 wordy-phrase" in out and "0.90 (0.40) n=5" in out
     assert "3 (excluded 1) | 1 / 1 / 1" in out and "JEV620x5" in out and "fake=2" in out
+    assert "PlainLanguage.gov pairs" in out and "WikiEvolve pairs" in out
     monkeypatch.setattr(bench, "run_model", lambda *a, **k: report)
     assert bench.main(["--model", "fake", "--suite", "strunk", "--json", str(Path("/dev/null"))]) == 0
     assert "Strunk 1918 pairs" in capsys.readouterr().out
+
+
+PROSE = "This is a plain sentence about the subject that runs long enough to count as a paragraph of prose here."
+
+
+def test_wikitext_lead_strips_markup_and_keeps_prose_paragraphs():
+    wikitext = "{{Infobox person|name=X}}\n[[File:a.jpg|thumb|A caption]]\n\n'''X''' is " + PROSE
+    wikitext += "\n\n== History ==\n\n" + PROSE
+    lead = bench.wikitext_lead(wikitext)
+    assert "Infobox" not in lead and "==" not in lead and "'''" not in lead
+    assert lead.startswith("X is This is a plain sentence")
+
+
+def _article(page, promo, clean):
+    def rev(label, text):
+        return {"page_id": 1, "page_title": page, "user_id": 1, "revision_timestamp": "2020-01-01T00:00:00Z",
+                "label": label, "revision_text": text}
+    return [rev("neg_pre", PROSE), rev("pos", promo), rev("neg_post", clean)]
+
+
+def test_wikievolve_pairs_use_pos_against_neg_post_and_are_cached(monkeypatch, tmp_path):
+    monkeypatch.setenv("RIFF_CACHE_DIR", str(tmp_path))
+    long = " ".join([PROSE] * 6)
+    promo, clean = "The best company ever. " + long, "A company. " + long
+    articles = {"test": [_article("A", promo, clean), _article("B", promo, promo)]}
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for kind in bench.WIKIEVOLVE_KINDS:
+            z.writestr(f"data/text_dataset_{kind}.json", json.dumps(articles))
+    downloads = []
+
+    def fake_retrieve(url, dest):
+        downloads.append(url)
+        Path(dest).write_bytes(buf.getvalue())
+
+    monkeypatch.setattr(bench.urllib.request, "urlretrieve", fake_retrieve)
+    pairs = bench.fetch_wikievolve_pairs(2, seed=0)
+    assert [p.id.split("/")[1] for p in pairs] == ["advert", "peacock"]
+    assert all("best company ever" in p.bad and "best company ever" not in p.good for p in pairs)
+    assert bench.fetch_wikievolve_pairs(2, seed=0) == pairs and len(downloads) == 1

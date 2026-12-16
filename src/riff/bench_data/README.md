@@ -3,9 +3,14 @@
 | File | Source | License |
 |---|---|---|
 | `strunk1918.jsonl` | Strunk, *The Elements of Style* (1918), Project Gutenberg #37134. 23 pairs hand-picked from rules 10-13 and 15, each mapped to the riff rule it teaches. Quoted examples are shortened to the first alternative where the book gives several. | Public domain (US) |
-| `plainlanguage.jsonl` | PlainLanguage.gov before-and-after examples, GSA/plainlanguage.gov at the commit recorded in each row. Regenerate with `scripts/build_plainlanguage.py`. | CC0 (US government work) |
+| `plainlanguage.jsonl` | 35 PlainLanguage.gov before/after pairs (short web text, handbooks, regulations, brochures; 8 to 400 words a side), GSA/plainlanguage.gov at the commit recorded in each row. Regenerate with `scripts/build_plainlanguage.py`. | CC0 (US government work) |
 
-Wikipedia Featured Article leads (CC-BY-SA) are downloaded to `~/.cache/riff/bench` at run time, not vendored.
+Downloaded to `~/.cache/riff/bench` at run time, not vendored (Wikipedia text is CC-BY-SA):
+
+- Featured Article leads, from the MediaWiki API.
+- WikiEvolve (De Kock and Vlachos, ACL 2022): per article, a revision labeled promotional (`pos`, from an `{{advert}}` or `{{peacock}}` tag) and a later revision after editors rewrote it (`neg_post`). The 72 MB archive
+  comes from the authors' GitHub repo, which has no license file; the text is Wikipedia's. The suite needs
+  `mwparserfromhell` (`pip install riff-lint[bench]`) to strip wikitext.
 
 ## Cited by the rules but not usable here
 
@@ -21,9 +26,8 @@ never from a model. A textbook "after" fixes one flaw; it is not certified as go
 
 ## Next
 
-Google's developer documentation style guide is CC-BY 4.0 with Recommended / Not recommended pairs; with
-attribution it can be vendored, and is the cheapest route to documentation-type pairs.
-
-Hand-curated pairs for rules whose sources are cite-only (write original minimal pairs), and revision-paired
-Wikipedia cleanup tags (the same article before and after a `{{Peacock}}` or `{{Advert}}` fix), which avoids the
-topic confound of comparing unrelated articles.
+- Google's developer documentation style guide is CC-BY 4.0 and pairs "Recommended" with "Not recommended". Few
+  pairs map to a riff rule (active voice, excessive claims, tone), so it is a small add rather than a suite.
+- Original minimal pairs for the rules whose sources are cite-only.
+- Email, memo, marketing and slide-deck pairs: no public-domain or openly licensed source found yet.
+- WikiEvolve's other tags (`weasel`, `fanpov`, `autobiography`) are in the same archive.

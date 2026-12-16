@@ -6,8 +6,10 @@ Three suites, none labeled by a model:
 
   strunk      23 hand-picked bad/good pairs from Strunk's 1918 Elements of Style (public domain), each mapped to
               the riff rule it teaches. Score: how often the rule's probability is higher on the bad text.
-  plain       21 before/after pairs from the US government's PlainLanguage.gov examples (CC0). Score: how often
+  plain       before/after pairs from the US government's PlainLanguage.gov examples (CC0). Score: how often
               the default decision-model rules find more problems in the "before" than in the rewrite.
+  wikievolve  Wikipedia articles in the version tagged promotional (advert, peacock) against the same article
+              after editors rewrote it (WikiEvolve, De Kock and Vlachos 2022). Scored like plain.
   wikipedia   Featured Article leads, text the community of editors promoted as the best on the site. Score:
               findings per 1,000 words and the share of leads with none. Good writing should stay quiet.
 
@@ -27,6 +29,7 @@ import os
 import random
 import urllib.parse
 import urllib.request
+import zipfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
@@ -41,10 +44,13 @@ from riff.rules.base import REGISTRY
 from riff.settings import Settings
 
 DATA = Path(__file__).parent / "bench_data"
-SUITES = ("strunk", "plain", "wikipedia")
+SUITES = ("strunk", "plain", "wikievolve", "wikipedia")
 WIKI_API = "https://en.wikipedia.org/w/api.php"
 WIKI_MIN_WORDS = 120
 USER_AGENT = "riff-bench/0.1 (writing-quality benchmark)"
+WIKIEVOLVE_URL = "https://raw.githubusercontent.com/christinedekock11/wiki-evolve/main/data.zip"
+WIKIEVOLVE_KINDS = ("advert", "peacock")
+LEAD_WORDS = 250
 
 
 @dataclass(frozen=True)
@@ -108,6 +114,57 @@ def fetch_featured_leads(n: int, seed: int = 0) -> list[Doc]:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("".join(json.dumps(d) + "\n" for d in docs), encoding="utf-8")
     return [Doc(d["id"], d["text"]) for d in (json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines())]
+
+
+def wikitext_lead(wikitext: str, limit: int = LEAD_WORDS) -> str:
+    """The opening prose of a wikitext revision: markup and templates stripped, whole paragraphs up to limit words."""
+    try:
+        import mwparserfromhell
+    except ImportError as exc:
+        raise BackendUnavailable("the wikievolve suite needs mwparserfromhell: pip install mwparserfromhell") from exc
+    paragraphs, words = [], 0
+    for para in mwparserfromhell.parse(wikitext).strip_code().split("\n\n"):
+        para = " ".join(ln for ln in para.splitlines() if not ln.lower().startswith(("file:", "image:", "thumb")))
+        if len(para.split()) < 15 or para.startswith(("==", "*", "|")):
+            continue
+        paragraphs.append(para.strip())
+        words += len(para.split())
+        if words >= limit:
+            break
+    return "\n\n".join(paragraphs)
+
+
+def fetch_wikievolve_pairs(n: int, seed: int = 0) -> list[Pair]:
+    """n pairs from WikiEvolve's test split: an article's revision labeled promotional, and a later revision of
+    the same article after editors rewrote it. The 72 MB archive is downloaded once; the sample is cached."""
+    path = cache_dir() / f"wikievolve-{n}-{seed}.jsonl"
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        archive = path.parent / "wikievolve-data.zip"
+        if not archive.exists():
+            urllib.request.urlretrieve(WIKIEVOLVE_URL, archive)  # noqa: S310 - fixed https URL
+        rng, rows = random.Random(seed), []
+        for kind in WIKIEVOLVE_KINDS:
+            with zipfile.ZipFile(archive) as z, z.open(f"data/text_dataset_{kind}.json") as f:
+                articles = json.load(f)["test"]
+            rng.shuffle(articles)
+            quota = n // len(WIKIEVOLVE_KINDS) + (n % len(WIKIEVOLVE_KINDS) if kind == WIKIEVOLVE_KINDS[0] else 0)
+            kept = 0
+            for revs in articles:
+                pos = next((r for r in revs if r["label"] == "pos"), None)
+                post = next((r for r in revs if r["label"] == "neg_post"), None)
+                if pos is None or post is None:
+                    continue
+                bad, good = wikitext_lead(pos["revision_text"]), wikitext_lead(post["revision_text"])
+                if len(bad.split()) >= 60 and len(good.split()) >= 60 and bad != good:
+                    key = f"wikievolve/{kind}/{pos['page_title']}@{pos['revision_timestamp']}"
+                    rows.append({"id": key, "bad": bad, "good": good})
+                    kept += 1
+                if kept >= quota:
+                    break
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    return [Pair(r["id"], r["bad"], r["good"], ()) for r in rows]
 
 
 @dataclass
@@ -193,12 +250,13 @@ class WikiScore:
 @dataclass
 class Report:
     """One model's scores. strunk maps rule to (pairs, win rate, separated). Texts with an errored unit are
-    excluded from plain and wikipedia and counted there."""
+    excluded from the pair suites and wikipedia and counted there. pairs maps a pair suite (plain, wikievolve)
+    to its score."""
 
     model: str
     errors: int = 0
     strunk: dict[str, tuple[int, float, float]] = field(default_factory=dict)
-    plain: PlainScore | None = None
+    pairs: dict[str, PlainScore] = field(default_factory=dict)
     wikipedia: WikiScore | None = None
 
 
@@ -260,10 +318,11 @@ def score_wikipedia(out: dict[str, Outcome]) -> WikiScore:
 
 
 # The kind of writing each suite is, as riff names it. "other" runs the general rules and no type-specific ones.
-SUITE_TYPES = {"plain": "other", "wikipedia": "article"}
+SUITE_TYPES = {"plain": "other", "wikievolve": "article", "wikipedia": "article"}
 
 
-def run_model(model: str, suites: tuple[str, ...], wiki: list[Doc], workers: int) -> Report:
+def run_model(model: str, suites: tuple[str, ...], data: dict[str, list], workers: int) -> Report:
+    """data holds the pairs for the plain and wikievolve suites and the leads for wikipedia."""
     codes = default_codes()
     report = Report(model)
     if "strunk" in suites:
@@ -271,16 +330,22 @@ def run_model(model: str, suites: tuple[str, ...], wiki: list[Doc], workers: int
         out = run_all(pair_items(pairs), model, workers, None)
         report.errors += sum(o.errors for o in out.values())
         report.strunk = score_strunk(pairs, out)
-    if "plain" in suites:
-        pairs = load_pairs("plainlanguage")
-        out = run_all(pair_items(pairs, codes), model, workers, SUITE_TYPES["plain"])
-        report.errors += sum(o.errors for o in out.values())
-        report.plain = score_plain(pairs, out)
+    for suite in ("plain", "wikievolve"):
+        if suite in suites:
+            out = run_all(pair_items(data[suite], codes), model, workers, SUITE_TYPES[suite])
+            report.errors += sum(o.errors for o in out.values())
+            report.pairs[suite] = score_plain(data[suite], out)
     if "wikipedia" in suites:
-        out = run_all({d.id: (d.text, codes) for d in wiki}, model, workers, SUITE_TYPES["wikipedia"])
+        out = run_all({d.id: (d.text, codes) for d in data["wikipedia"]}, model, workers, SUITE_TYPES["wikipedia"])
         report.errors += sum(o.errors for o in out.values())
         report.wikipedia = score_wikipedia(out)
     return report
+
+
+PAIR_TITLES = {
+    "plain": "PlainLanguage.gov pairs: do the default decision-model rules rate the before worse than the rewrite",
+    "wikievolve": "WikiEvolve pairs: do they rate the promotional-tagged revision worse than the rewritten one",
+}
 
 
 def render(reports: list[Report]) -> str:
@@ -295,12 +360,14 @@ def render(reports: list[Report]) -> str:
                      for c in rules]
             lines.append(f"| {r.model} | " + " | ".join(cells) + " |")
         lines.append("")
-    if any(r.plain for r in reports):
-        lines += ["### PlainLanguage.gov pairs: do the default decision-model rules rate the before worse",
-                  "", "| model | pairs | before more / tie / fewer findings | findings per 100 words: before, after | "
-                  "before has the stronger top rule | most-fired: before / after |", "|---|---|---|---|---|---|"]
+    for suite, title in PAIR_TITLES.items():
+        if not any(suite in r.pairs for r in reports):
+            continue
+        lines += [f"### {title}", "", "| model | pairs | bad more / tie / fewer findings | "
+                  "findings per 100 words: bad, good | bad has the stronger top rule | most-fired: bad / good |",
+                  "|---|---|---|---|---|---|"]
         for r in reports:
-            if (pl := r.plain) is not None:
+            if (pl := r.pairs.get(suite)) is not None:
                 fired = [", ".join(f"{c}x{n}" for c, n in Counter(pl.fired[i]).most_common(3)) for i in (0, 1)]
                 lines.append(f"| {r.model} | {pl.n} (excluded {pl.excluded}) | {pl.worse} / {pl.tie} / {pl.better} | "
                              f"{pl.per_100(0):.2f}, {pl.per_100(1):.2f} | {pl.top_wins / max(pl.n, 1):.2f} | "
@@ -324,15 +391,21 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m riff.bench", description=__doc__.split("\n\n")[0])
     p.add_argument("--model", action="append", required=True, help="decision model; repeat to compare")
     p.add_argument("--suite", nargs="*", default=list(SUITES), choices=SUITES)
-    p.add_argument("-n", type=int, default=30, help="Wikipedia leads to sample")
+    p.add_argument("-n", type=int, default=30, help="Wikipedia leads and WikiEvolve pairs to sample")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--json", help="also write the reports here")
     args = p.parse_args(argv)
     suites = tuple(args.suite)
-    wiki = fetch_featured_leads(args.n, args.seed) if "wikipedia" in suites else []
+    data: dict[str, list] = {}
+    if "plain" in suites:
+        data["plain"] = load_pairs("plainlanguage")
     try:
-        reports = [run_model(m, suites, wiki, args.workers) for m in args.model]
+        if "wikievolve" in suites:
+            data["wikievolve"] = fetch_wikievolve_pairs(args.n, args.seed)
+        if "wikipedia" in suites:
+            data["wikipedia"] = fetch_featured_leads(args.n, args.seed)
+        reports = [run_model(m, suites, data, args.workers) for m in args.model]
     except BackendUnavailable as exc:
         print(f"error: {exc}")
         return 2
