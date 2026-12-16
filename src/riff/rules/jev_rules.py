@@ -48,7 +48,9 @@ jev_rule(
         "directly saying it?",
         "includes": "Structural announcers naming the count or shape of what follows, throat-clearing frames, "
         "and restating the prompt before answering.",
-        "not_for": "A passage that states its actual point directly, even if it opens with a topic sentence.",
+        "not_for": "A passage that states its actual point directly, even if it opens with a topic sentence. A lead-in "
+        "ending in a colon that introduces a list of conditions, steps or items, where the list carries the content "
+        "(\"Applicants must meet these conditions:\").",
     },
 )
 

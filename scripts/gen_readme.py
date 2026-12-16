@@ -372,6 +372,7 @@ uv run pytest --cov                   # tests; coverage floor 90%. Live Jev test
 uv run python scripts/gen_readme.py   # regenerate this README from the rule catalog
 uv run python scripts/probe_rules.py JEV123         # a Jev rule's probability on its own examples
 uv run python scripts/bench_structure.py CORPUS_DIR # offline rules over a human/AI corpus
+uv run python -m riff.bench --model jev-latest --model openai:gpt-6-luna   # compare decision models on judged writing
 ```
 
 Edit `scripts/gen_readme.py`, not `README.md`: the README is generated, so a hand edit is
